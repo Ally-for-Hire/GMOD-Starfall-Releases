@@ -21,14 +21,23 @@ U = 39.3701
 
 local G2D = Vector2(0, G[3])
 local GZ = -G[3]
-local TIME_STEP = game.getTickInterval()
+-- Fixed integration step (was game.getTickInterval()): halves the per-sim iteration count vs a 66-tick
+-- server and makes the ballistic table identical across 33/66-tick servers (it used to differ). 0.03
+-- is the step 33-tick servers already ran. (Ported from the private chip's lead computer.)
+local TIME_STEP = 0.03
 local VALIDGUN = false
 
-local QUOTA_RATIO_MAX = 0.92
-local STEP_INTERVAL = 0.05
-local MAX_STEPS_PER_TICK = 6
+-- Dataset build throttle: one simulateImpact is a full atomic trajectory, so 6/tick was a huge build
+-- spike. 1/tick + a tighter budget keeps the transient build well under control after a gun change.
+local QUOTA_RATIO_MAX = 0.5
+-- Chunked trajectory integration: one flight is integrated across many generation ticks, at most
+-- MAX_ITERS_PER_TICK steps/tick, so the build never spikes to a full trajectory. STEP_INTERVAL 50 Hz
+-- keeps total build time reasonable. MAX_ITERS_PER_TICK is the dial (lower = lower peak, slower build).
+local STEP_INTERVAL = 0.02
+local MAX_ITERS_PER_TICK = 12
+local MAX_STEPS_PER_TICK = 1
 local MAX_DISTANCE_GU = 50000
-local MAX_DATASET_POINTS = 768
+local MAX_DATASET_POINTS = 384
 local MIN_DISTANCE_STEP = 0.5
 local LOW_ARC_EPS = 2
 local LOW_ARC_DESCENTS = 3
@@ -63,9 +72,13 @@ local GEN_STEP_MAX = 0.25
 local GEN_STEP = GEN_STEP_DEFAULT
 local GEN_MAX_DISTANCE = 0
 local GEN_DONE = false
+local GEN_BUILDING = false
 local GEN_TOKEN = 0
 local GEN_LAST_DISTANCE = 0
 local GEN_DESCENT_COUNT = 0
+-- In-flight trajectory state for the current GEN_ANGLE, carried across generation ticks (chunked).
+local SIM_POS, SIM_VEL, SIM_TIME, SIM_PREVPOS, SIM_PREVTIME
+local SIM_ACTIVE = false
 
 local D_MIN = 0
 local D_MAX = 0
@@ -351,6 +364,7 @@ end
 
 local function finishDataset()
     GEN_DONE = true
+    GEN_BUILDING = false
 
     if not VALIDGUN or not isValid(I.Gun) then
         dprint("finishDataset: gun invalid or not valid")
@@ -392,6 +406,62 @@ local function isOverBudget()
     return (chip():getQuotaUsed() / maxQuota) > QUOTA_RATIO_MAX
 end
 
+-- Begin a fresh trajectory for `angleDeg` in the module-level SIM_* state (resumable across ticks).
+local function startSim(angleDeg, mv, md)
+    local angleRad = math.rad(angleDeg)
+    local dir = Vector2(math.cos(angleRad), math.sin(angleRad))
+
+    SIM_POS = dir * md
+    SIM_VEL = dir * mv
+    SIM_TIME = 0
+    SIM_PREVPOS = SIM_POS
+    SIM_PREVTIME = 0
+    SIM_ACTIVE = true
+end
+
+-- Advance the current trajectory by up to `maxIters` steps. Identical physics to simulateImpact, just
+-- resumable. Returns status ("continue"/"impact"/"skip"), impactTime, impactDist, itersUsed.
+local function advanceSim(dc, maxIters)
+    local dt = TIME_STEP
+    local n = 0
+
+    while n < maxIters and SIM_TIME < MAX_TIME and SIM_POS[2] > 0 do
+        SIM_PREVPOS = SIM_POS
+        SIM_PREVTIME = SIM_TIME
+
+        local speed = SIM_VEL:getLength()
+        if speed <= 0 then SIM_TIME = MAX_TIME break end
+
+        local dragNum = (dc * speed * speed) / 40
+        local clampV = speed * 0.9
+        dragNum = math.min(dragNum * dt, clampV)
+        local dragVec = SIM_VEL:getNormalized() * dragNum
+
+        SIM_POS = SIM_POS + SIM_VEL * dt
+        SIM_VEL = SIM_VEL + (G2D * dt - dragVec)
+        SIM_TIME = SIM_TIME + dt
+        n = n + 1
+    end
+
+    if SIM_TIME < MAX_TIME and SIM_POS[2] > 0 then
+        return "continue", nil, nil, n
+    end
+
+    SIM_ACTIVE = false
+
+    if SIM_POS[2] <= 0 and SIM_PREVPOS[2] > 0 then
+        local denom = SIM_PREVPOS[2] - SIM_POS[2]
+        if math.abs(denom) > 1e-6 then
+            local frac = SIM_PREVPOS[2] / denom
+            local impactPos = SIM_PREVPOS + (SIM_POS - SIM_PREVPOS) * frac
+            local impactT = SIM_PREVTIME + (SIM_TIME - SIM_PREVTIME) * frac
+            return "impact", impactT, impactPos[1], n
+        end
+    end
+
+    return "skip", nil, nil, n
+end
+
 local function stepDatasetGeneration(token)
     if token ~= GEN_TOKEN then return end
     if GEN_DONE or not VALIDGUN or not isValid(I.Gun) then return end
@@ -404,9 +474,8 @@ local function stepDatasetGeneration(token)
         return
     end
 
-    local stepsThisTick = 0
-    while stepsThisTick < MAX_STEPS_PER_TICK and not GEN_DONE do
-        if isOverBudget() then break end
+    local itersLeft = MAX_ITERS_PER_TICK
+    while itersLeft > 0 and not GEN_DONE do
         if #DATASET >= MAX_DATASET_POINTS then
             GEN_DONE = true
             break
@@ -416,8 +485,18 @@ local function stepDatasetGeneration(token)
             break
         end
 
-        local impactTime, impactDistance = simulateImpact(GEN_ANGLE, mv, dc, md)
-        if impactTime and impactDistance then
+        if not SIM_ACTIVE then
+            startSim(GEN_ANGLE, mv, md)
+        end
+
+        local status, impactTime, impactDistance, used = advanceSim(dc, itersLeft)
+        itersLeft = itersLeft - used
+
+        if status == "continue" then
+            break  -- trajectory not finished; resume next generation tick
+        end
+
+        if status == "impact" then
             if impactDistance > MAX_DISTANCE_GU then
                 GEN_DONE = true
                 break
@@ -447,7 +526,6 @@ local function stepDatasetGeneration(token)
 
         GEN_ANGLE = GEN_ANGLE + GEN_STEP
         GEN_STEP = math.min(GEN_STEP * GEN_STEP_GROWTH, GEN_STEP_MAX)
-        stepsThisTick = stepsThisTick + 1
     end
 
     if GEN_DONE then
@@ -471,8 +549,10 @@ local function generateDataset()
     GEN_STEP = GEN_STEP_DEFAULT
     GEN_MAX_DISTANCE = 0
     GEN_DONE = false
+    GEN_BUILDING = true
     GEN_LAST_DISTANCE = 0
     GEN_DESCENT_COUNT = 0
+    SIM_ACTIVE = false
     D_MIN = 0
     D_MAX = 0
 
@@ -527,7 +607,10 @@ function updateValues(token)
         or newAmmoType ~= ammoType
         or not nearlyEqual(newMuzzleDist, MUZZLE_DIST, EPS_MUZZLE_ABS, EPS_MUZZLE_REL)
 
-    if changed then
+    -- Defer a re-gen while a build is in progress: don't restart the (now multi-second chunked) build
+    -- mid-flight. Leave the cached values stale so the NEXT poll re-detects the change once the build
+    -- finishes -- prevents a spurious per-second "change" from rebuilding forever.
+    if changed and not GEN_BUILDING then
         muzzleVelocity = newMV
         dragCoef = newDrag
         ammoType = newAmmoType
