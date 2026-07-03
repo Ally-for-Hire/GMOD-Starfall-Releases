@@ -1,0 +1,257 @@
+--@name PBNC Fire Service
+--@author Ally for Hire / Merydian9
+
+--[[
+Shared auto-artillery servicer for the Merydian gun controllers. Turns a PBNC fire order
+(Missions positions + FireActive/FirePos/FireRounds + an Auto flag) into decisions the host
+controller applies each tick: which position to auto-accept (PosRequest), whether to override the
+aim onto the mission + force the turret, whether to auto-fire, and the live rounds-remaining
+feedback (RoundsRes -> PBNC).
+
+The host must have required a CFBA ballistics lib exposing:
+  CFBA_CanHit(base, pos)      -> bool     reachability (used only in Auto mode to pick a target)
+  CFBA_SolveStatic(base, pos) -> _, aim   the barrel aim point (host uses it for HAimPos)
+
+Behaviour (confirmed with the user 2026-07-01):
+  Auto ~= 0 : auto-lock the first REACHABLE open mission (hold PosRequest + aim on it), then aim +
+              auto-fire the awarded mission "constantly" until the requested rounds are expended.
+  Auto == 0 : aim-assist only - swing the turret onto a claimed mission but never pull the trigger
+              (the player fires). Rounds are still counted so RoundsRes feedback works either way.
+]]--
+
+-- ============================ constants ============================
+PBNCFS_ALIGN_DEG = 2       -- auto-fire only when the barrel is within this angle of the aim solution
+PBNCFS_CENTER_DEG = 0.15   -- return-to-home "centred" tolerance (much tighter than the fire align)
+PBNCFS_POS_RETRY = 0.5     -- min seconds between reachable-mission scans
+PBNCFS_TARGET_TOL = 256    -- PBNC PosRequest claim tolerance; also used to keep a latched target valid
+PBNCFS_REJECT_RESPONSE_INTERVAL = 8  -- min seconds between auto-response bursts (owner-chat print is burst-limited)
+PBNCFS_MAX_RESPONSE_LINES = 3        -- cap reject lines per burst so the owner's chat is never flooded
+
+-- ============================ state ============================
+local ALIGN_DOT  = math.cos(math.rad(PBNCFS_ALIGN_DEG))
+local CENTER_DOT = math.cos(math.rad(PBNCFS_CENTER_DEG))
+local ZERO       = Vector()
+local servicing  = false  -- currently working a claimed mission
+local firedCount = 0      -- rounds counted since the current mission started
+local wasReady   = false  -- acfReady last tick (a shot = ready -> not-ready transition)
+local lastPick   = -1e9   -- last PosRequest auto-accept refresh time
+local pendingAim = ZERO    -- open mission held until PBNC awards it or it disappears
+local cancelledAim = ZERO  -- player-cancelled open/ordinance target; ignored until it disappears
+local GU_PER_METER = 39.3701 -- ACF m->GU, used only to print human-readable distances
+local lastRejectReport = -1e9 -- last idle "not accepting" / setup burst time (throttle)
+local lastHoldReport = -1e9   -- last servicing "holding fire" evaluation/report time (throttle)
+
+-- ============================ helpers ============================
+local function vv(v)
+    return type(v) == "Vector" and v:getLength() > 0
+end
+
+local function samePos(a, b)
+    return vv(a) and vv(b) and (a - b):getLength() <= PBNCFS_TARGET_TOL
+end
+
+local function missionListed(missions, target)
+    if type(missions) ~= "table" or not vv(target) then return false end
+    for i = 1, #missions do
+        if samePos(missions[i], target) then return true end
+    end
+    return false
+end
+
+local function pickTarget(base, missions)
+    if type(missions) ~= "table" or not CFBA_CanHit then return ZERO end
+    for i = 1, #missions do
+        local p = missions[i]
+        if vv(p) and not samePos(p, cancelledAim) and CFBA_CanHit(base, p) then return p end
+    end
+    return ZERO
+end
+
+-- ============================ api ============================
+-- cancels the open/pending auto target, used by the host's R/Lock input for ordinance cancellation
+function PBNCFS_CancelPending()
+    if not vv(pendingAim) then return false end
+    cancelledAim = pendingAim
+    pendingAim = ZERO
+    lastPick = -1e9
+    return true
+end
+
+-- true when the gun barrel points within PBNCFS_ALIGN_DEG of the given aim point
+function PBNCFS_Aligned(gun, aim)
+    if not (gun and gun:isValid() and vv(aim)) then return false end
+    return gun:getForward():dot((aim - gun:getPos()):getNormalized()) >= ALIGN_DOT
+end
+
+-- true when the barrel is within the tight PBNCFS_CENTER_DEG of the aim point. Used for the
+-- return-to-home completion: the loose 2 deg fire align let the turret disable visibly short of
+-- centre, so re-centring waits for this tighter tolerance (well within the gyro aimer's ~0.01 deg
+-- settle precision), which makes it stop dead-centre instead of a couple degrees off.
+function PBNCFS_Centered(gun, aim)
+    if not (gun and gun:isValid() and vv(aim)) then return false end
+    return gun:getForward():dot((aim - gun:getPos()):getNormalized()) >= CENTER_DOT
+end
+
+-- ============================ auto-responses ============================
+-- Server-side owner-chat diagnostics for the two silent-failure cases the operator asked about:
+-- (1) idle+Auto but no listed mission is acceptable, and (2) servicing a mission but holding fire.
+-- StarfallEx print() lands in the chip owner's chat and is burst-limited, so every path here is gated
+-- behind PBNCFS_REJECT_RESPONSE_INTERVAL and capped at PBNCFS_MAX_RESPONSE_LINES. Silent when there is
+-- nothing to report. The reason strings come straight from the ballistics lib's CFBA_CanHit second
+-- return, so both the private (terrain-aware) and public (range-gate) backends work unchanged.
+
+-- GU -> whole-metre text for the human-readable distances.
+local function metersText(gu)
+    return math.floor(gu / GU_PER_METER + 0.5) .. "m"
+end
+
+-- one owner-chat line, tagged so the operator can tell battery auto-responses from other chips.
+local function report(msg)
+    print(Color(255, 190, 60), "[Battery] ", Color(255, 255, 255), msg)
+end
+
+-- barrel-to-aim error in degrees (how far the gyro aimer still has to slew before the fire gate opens).
+local function offAngleDeg(gun, aim)
+    if not (gun and gun:isValid() and vv(aim)) then return 0 end
+    local dot = gun:getForward():dot((aim - gun:getPos()):getNormalized())
+    if dot > 1 then dot = 1 elseif dot < -1 then dot = -1 end
+    return math.deg(math.acos(dot))
+end
+
+-- Barrel aim + time-to-arrive for the mission position, using whichever solve the host's backend has:
+-- the private backend's terrain-aware CFBA_SolveStaticClear (matches the controller's mission arc) or
+-- the public backend's low-arc CFBA_SolveStatic. Both return (_, aim, tta). Only called on the throttle.
+local function solveHoldAim(base, targetPos)
+    local solve = CFBA_SolveStaticClear or CFBA_SolveStatic
+    if not solve then return nil, 0 end
+    local _, aim, tta = solve(base, targetPos)
+    return aim, tta or 0
+end
+
+-- Idle+Auto, missions listed, none acceptable: report WHY per distinct reason (deduped so a single
+-- setup fault like "table not built" prints once, not once per mission), capped and throttled. A
+-- player-cancelled target is skipped (it was ignored on purpose, not refused for a ballistic reason).
+local function reportNoAccept(now, base, missions)
+    if now - lastRejectReport < PBNCFS_REJECT_RESPONSE_INTERVAL then return end
+    if type(missions) ~= "table" or #missions == 0 or not CFBA_CanHit then return end
+
+    lastRejectReport = now
+    local lines = 0
+    local seen = {}
+    for i = 1, #missions do
+        if lines >= PBNCFS_MAX_RESPONSE_LINES then break end
+        local p = missions[i]
+        if vv(p) and not samePos(p, cancelledAim) then
+            local ok, why = CFBA_CanHit(base, p)
+            local reason = why or "no ballistic solution"
+            if not ok and not seen[reason] then
+                seen[reason] = true
+                local off = p - base:getPos()
+                off:setZ(0)
+                report("not accepting mission #" .. i .. " (" .. metersText(off:getLength()) .. "): " .. reason)
+                lines = lines + 1
+            end
+        end
+    end
+end
+
+-- Servicing a claimed mission but the trigger isn't being pulled: say why, mirroring the controller's
+-- fire gate (rounds -> ready -> clear solution -> alignment). Autonomous mode only (a manned aim-assist
+-- setup fires on the operator, so holding there is expected -> silent). Silent too when the solution is
+-- good and the barrel is on target, i.e. the gun is actually firing. Throttled + solves at most once per
+-- window, so nothing extra runs on the 50 Hz path.
+local function reportHold(now, gun, base, firePos, remaining, ready, auto)
+    if (auto or 0) == 0 then return end
+    if now - lastHoldReport < PBNCFS_REJECT_RESPONSE_INTERVAL then return end
+    lastHoldReport = now
+
+    local reason
+    if not vv(firePos) then
+        reason = "invalid fire position from PBNC"
+    elseif remaining <= 0 then
+        reason = "no rounds remaining for this mission"
+    elseif not ready then
+        reason = "gun not ready (reloading or out of ammo)"
+    else
+        local aim, tta = solveHoldAim(base, firePos)
+        if tta <= 0 then
+            local why = nil
+            if CFBA_CanHit then
+                local canOk
+                canOk, why = CFBA_CanHit(base, firePos)
+            end
+            reason = why and ("no clear firing solution: " .. why) or "no clear firing solution"
+        elseif not PBNCFS_Aligned(gun, aim) then
+            reason = string.format("aligning onto target (%.1f deg off)", offAngleDeg(gun, aim))
+        else
+            return
+        end
+    end
+
+    report("holding fire: " .. reason)
+end
+
+-- host calls this once per tick; returns posReq, aimOverride (or nil), forceTurret, wantFire, roundsRes
+function PBNCFS_Service(now, gun, base, missions, fireActive, firePos, fireRounds, auto)
+    local gunOk  = gun and gun:isValid()
+    local baseOk = base and base:isValid()
+
+    -- idle: no claimed mission -> optionally lock and request one reachable mission (Auto mode only)
+    if (fireActive or 0) == 0 or not gunOk or not baseOk then
+        servicing = false
+        firedCount = 0
+        wasReady = gunOk and gun:acfReady() or false
+
+        if (auto or 0) == 0 or not gunOk or not baseOk then
+            -- Autonomous but the wired gun/base isn't usable: surface it (throttled) instead of the
+            -- battery silently idling with open missions on the board. Manned mode (auto==0) is silent.
+            if (auto or 0) ~= 0 and (not gunOk or not baseOk)
+                and type(missions) == "table" and #missions > 0
+                and now - lastRejectReport >= PBNCFS_REJECT_RESPONSE_INTERVAL then
+                lastRejectReport = now
+                report("not accepting: " .. (not gunOk and "no valid gun wired" or "no valid base wired"))
+            end
+            pendingAim = ZERO
+            cancelledAim = ZERO
+            return ZERO, nil, false, false, 0
+        end
+
+        if vv(pendingAim) and not missionListed(missions, pendingAim) then
+            pendingAim = ZERO
+        end
+        if vv(cancelledAim) and not missionListed(missions, cancelledAim) then
+            cancelledAim = ZERO
+        end
+
+        if now - lastPick >= PBNCFS_POS_RETRY then
+            lastPick = now
+            if not vv(pendingAim) or not CFBA_CanHit or not CFBA_CanHit(base, pendingAim) then
+                pendingAim = pickTarget(base, missions)
+            end
+        end
+
+        if vv(pendingAim) then
+            return pendingAim, pendingAim, true, false, 0
+        end
+
+        reportNoAccept(now, base, missions)
+        return ZERO, nil, false, false, 0
+    end
+
+    -- servicing a claimed mission: count shots (any ready -> reloading edge), aim onto it, force turret
+    pendingAim = ZERO
+    if not servicing then
+        servicing = true
+        firedCount = 0
+        wasReady = gun:acfReady()
+    end
+    local ready = gun:acfReady()
+    if wasReady and not ready then firedCount = firedCount + 1 end
+    wasReady = ready
+
+    local aimOv = vv(firePos) and firePos or nil
+    local remaining = math.max(0, (fireRounds or 0) - firedCount)
+    local wantFire = (auto or 0) ~= 0 and remaining > 0 and ready and aimOv ~= nil
+    reportHold(now, gun, base, firePos, remaining, ready, auto)
+    return ZERO, aimOv, aimOv ~= nil, wantFire, remaining
+end

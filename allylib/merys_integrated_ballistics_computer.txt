@@ -70,6 +70,9 @@ local GEN_STEP_DEFAULT = 0.01
 local GEN_STEP_GROWTH = 1.5
 local GEN_STEP_MAX = 0.25
 local GEN_STEP = GEN_STEP_DEFAULT
+-- Max-range angle is always <= 45 deg under gravity + drag, so sweeping above this can never add
+-- range. Hard backstop above peak; the real early-out is the skip/descent termination below.
+local MAX_GEN_ANGLE = 60
 local GEN_MAX_DISTANCE = 0
 local GEN_DONE = false
 local GEN_BUILDING = false
@@ -470,7 +473,11 @@ local function stepDatasetGeneration(token)
     local dc = dragCoef
     local md = MUZZLE_DIST
     if mv <= 0 then
+        -- Gun not ready (no muzzle velocity). Clear GEN_BUILDING so updateValues can retry once the
+        -- gun reports a real muzzle vel -- otherwise the build latches "in progress" forever and the
+        -- solver is stuck with no table and mv=0 (raw aim, no drop/lead).
         GEN_DONE = true
+        GEN_BUILDING = false
         return
     end
 
@@ -480,7 +487,7 @@ local function stepDatasetGeneration(token)
             GEN_DONE = true
             break
         end
-        if GEN_ANGLE > 89 then
+        if GEN_ANGLE > MAX_GEN_ANGLE then
             GEN_DONE = true
             break
         end
@@ -494,6 +501,17 @@ local function stepDatasetGeneration(token)
 
         if status == "continue" then
             break  -- trajectory not finished; resume next generation tick
+        end
+
+        if status == "skip" and GEN_MAX_DISTANCE > 0 then
+            -- Flight time exceeded MAX_TIME without impacting. Time-of-flight increases
+            -- MONOTONICALLY with launch angle, so every higher angle also exceeds MAX_TIME and
+            -- only "skip"s too. The useful low-arc envelope ends here -- stop instead of sweeping
+            -- dead high-angle trajectories to MAX_GEN_ANGLE. Dominant build cost for LOW-VELOCITY
+            -- rounds; the table is IDENTICAL (skipped angles never produced points). The
+            -- GEN_MAX_DISTANCE > 0 guard ignores the degenerate angle-0 skip before the arc starts.
+            GEN_DONE = true
+            break
         end
 
         if status == "impact" then
@@ -597,7 +615,12 @@ function updateValues(token)
     end
 
     local newMV = gun:acfMuzzleVel() or 0
-    local newDrag = (gun:acfDragCoef() or 0) * U
+    -- ACE's acfDragCoef() returns BulletData.DragCoef / ACF.DragDiv (DragDiv = 40), and the
+    -- integrator (simulateImpact) re-applies that same /40 -- so the stored value must be the
+    -- RAW DragCoef, i.e. acfDragCoef() * 40, to match ACE's in-flight drag (sv_acfballistics:163)
+    -- exactly. (Previously * U = 39.3701, the m->GU *velocity* factor, which under-dragged the
+    -- prediction ~1.6% -> a slight long-range over-throw. U is right for velocity, not drag.)
+    local newDrag = (gun:acfDragCoef() or 0) * 40
     local newAmmoType = gun:acfAmmoType() or ""
     local newMuzzleDist = computeMuzzleDistance(gun)
 
@@ -610,7 +633,10 @@ function updateValues(token)
     -- Defer a re-gen while a build is in progress: don't restart the (now multi-second chunked) build
     -- mid-flight. Leave the cached values stale so the NEXT poll re-detects the change once the build
     -- finishes -- prevents a spurious per-second "change" from rebuilding forever.
-    if changed and not GEN_BUILDING then
+    -- REQUIRE newMV > 0: a gun wired while unloaded/mid-spawn reports acfMuzzleVel()==0; building then
+    -- would bail on mv<=0 and LATCH GEN_BUILDING=true forever, leaving the solver stuck with mv=0 and
+    -- no table (raw aim, no drop/lead). Stale cache keeps `changed` true so we retry until mv>0.
+    if changed and newMV > 0 and not GEN_BUILDING then
         muzzleVelocity = newMV
         dragCoef = newDrag
         ammoType = newAmmoType
@@ -656,6 +682,33 @@ end
 
 function CFBA_SolveStatic(base, targetPos)
     return solveStaticIntercept(base, targetPos or ZERO_VEC)
+end
+
+-- GU -> whole-metre text for the human-readable reasons (U = m->GU, defined up top).
+local function metersText(gu)
+    return math.floor(gu / U + 0.5) .. "m"
+end
+
+-- Reachability gate for PBNC auto-accept ("only accept what we can hit"): the built dataset's
+-- D_MIN/D_MAX bound the reachable ground range, so a target outside that band cannot be hit. Returns
+-- false until the table is ready (D_MAX>0), so a battery never accepts a mission it can't verify.
+-- This static lib has no per-shot impact verify, so this is a max-range gate (see the lead computer's
+-- CFBA_CanHit for the true impact-sim version). SECOND return (only meaningful when false): a short
+-- human-readable reason so the shared PBNC fire service can tell the operator why a mission is refused.
+function CFBA_CanHit(base, targetPos)
+    if not (base and base:isValid()) then return false, "no valid base" end
+    if not targetPos then return false, "no target position" end
+    if D_MAX <= 0 then
+        if muzzleVelocity <= 0 then return false, "ballistic table not built (gun reports no muzzle velocity)" end
+        if GEN_BUILDING then return false, "ballistic table still building" end
+        return false, "ballistic table not built"
+    end
+    local off = targetPos - base:getPos()
+    off:setZ(0)
+    local d = off:getLength()
+    if d > D_MAX then return false, "out of range: " .. metersText(d) .. " > max " .. metersText(D_MAX) end
+    if d < D_MIN then return false, "inside minimum range: " .. metersText(d) .. " < min " .. metersText(D_MIN) end
+    return true
 end
 
 function ballisticTime(distance)
