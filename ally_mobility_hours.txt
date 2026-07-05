@@ -28,8 +28,9 @@
 -- direction, chattered left/right, and abandoned turns before they finished. Replaced
 -- with a flat, always-on-while-driving-straight corrector: brake = (|yaw| -
 -- COUNTERSTEER_THRESHOLD) * COUNTERSTEER_GAIN on ONE track, ZERO brake inside the
--- fixed deadband, and the brake side COMMITTED per excursion -- it can only change by
--- passing back through the deadband, so it cannot ping-pong left/right. The side
+-- fixed deadband, and ONE braked side per yaw-SIGN excursion (the side follows the
+-- filtered yaw sign, so it cannot ping-pong within an excursion and re-commits
+-- correctly even when a fast crossing skips the deadband between ticks). The side
 -- convention is now TIED to the driver's A/D steering (AutoSteerInvert ~=
 -- INVERT_STEERING, the same flip applyBrakeSteer uses), so if A/D steers correctly on
 -- a rig, counter-steer corrects correctly by construction. The separate
@@ -1092,11 +1093,13 @@ local function applyCounterSteer(driveDir, brakePower)
     if AutoSteerInvert ~= INVERT_STEERING then yawWhileDriving = -yawWhileDriving end
     local wantSide = (yawWhileDriving < 0) and 1 or -1   -- +1 = right track, -1 = left (addTurnBrake turnDir)
 
-    -- 5) Anti-alternation: commit to a side on leaving the deadband and HOLD it. To
-    -- reverse yaw the rate must pass back through 0 (hence through the deadband, where
-    -- step 2 clears the commitment), so this can never brake the wrong way -- it only
-    -- prevents a direct left->right flip during a single excursion (the ping-pong).
-    if CounterSteerSide == 0 then CounterSteerSide = wantSide end
+    -- 5) Anti-alternation: one braked side per yaw-SIGN excursion. wantSide only changes
+    -- when the filtered yaw sign flips, so within one excursion the side cannot ping-pong;
+    -- on a genuine fast crossing, following wantSide is REQUIRED. (An earlier form held the
+    -- side until a tick sampled inside the deadband -- but a hard correction can swing the
+    -- yaw across the whole +/-X band BETWEEN 10 Hz ticks, and holding the stale side then
+    -- brakes the wrong track and pumps the spin. Caught by the fleet sim, 2026-07-05.)
+    CounterSteerSide = wantSide
 
     addTurnBrake(CounterSteerSide, correctionBrake, CLUTCH_FULL)
 end
