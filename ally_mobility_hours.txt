@@ -4,70 +4,65 @@
 --@include allylib/general_algorithms.txt
 --@server
 
---- Version 0.22.0
+--- Version 0.23.0
+-- Weld-latch braking (0.23.0): the chip now welds each drive wheel to the Base on a
+-- no-input near-stop (speed < WELD_STOP_SPEED) and removes the welds the instant there
+-- is driver input, BEFORE any throttle applies -- exactly like the ACF all-in-one
+-- controller's SetLatches, with zero wiring. The dynamic Brake output only removes
+-- wheel spin (friction-limited), so heavy rigs creep at a "stop" and cranking the value
+-- just spazzes the wheels; the weld is the real hold. Wheels are auto-discovered from
+-- the same acfLinks drivetrain walk as the engines. DISABLE_WELD_BRAKE = true reverts
+-- to spin-brake only. Starfall removes chip-created constraints when the chip is
+-- removed/restarted, so latches cannot outlive the chip. The LeftWeldLatch /
+-- RightWeldLatch wire outputs now report the real internal latch state (previously
+-- they fired on ANY brake, incl. steering, and were meant to be wired externally --
+-- superseded by the internal welds).
+-- Mod-aware brake scale (0.23.0): ACF-3's Brake removes Brake/100 of a wheel's spin
+-- per tick (so ~100 = full), while ACE's Brake is a torque (Vel * Inertia * Brake / 5,
+-- so ~1 is already full and 100 is a violent wheel spazz). The chip detects the
+-- installed mod once at startup (via ACE-only Starfall entity methods) and resolves
+-- MAX_BRAKE_POWER to BRAKE_STRENGTH_ACE or BRAKE_STRENGTH_ACF accordingly.
+-- Counter-steer FLAT REWORK (0.23.0): the 0.18-0.22 counter-steer line (predictive
+-- PID, self-calibrating noise/scale envelopes, brake-to-arrest, post-steer window,
+-- heading hold) is SUPERSEDED and removed -- in-game it spun out, corrected the wrong
+-- direction, chattered left/right, and abandoned turns before they finished. Replaced
+-- with a flat, always-on-while-driving-straight corrector: brake = (|yaw| -
+-- COUNTERSTEER_THRESHOLD) * COUNTERSTEER_GAIN on ONE track, ZERO brake inside the
+-- fixed deadband, and the brake side COMMITTED per excursion -- it can only change by
+-- passing back through the deadband, so it cannot ping-pong left/right. The side
+-- convention is now TIED to the driver's A/D steering (AutoSteerInvert ~=
+-- INVERT_STEERING, the same flip applyBrakeSteer uses), so if A/D steers correctly on
+-- a rig, counter-steer corrects correctly by construction. The separate
+-- INVERT_COUNTERSTEERING knob is REMOVED: that decoupling was the wrong-direction
+-- spin-out (INVERT_STEERING=true rigs did not flip the correction, so it braked the
+-- wrong track -> positive feedback). The reverse-bite transfer-gear flip is dropped
+-- with it -- ship the pure brake model first.
 -- Sourced from https://github.com/Ally-for-Hire/gmod-starfall-projects/blob/main/ally_mobility_hours.txt
--- Counter-steer windowing (0.22.0): straight-line yaw correction now only brakes for
--- COUNTERSTEER_WINDOW seconds (default 1.0s) AFTER the driver releases A/D, instead of
--- continuously while driving straight. The window is armed while steering and counts
--- down once A/D is released; calibration keeps running outside it so the next release is
--- ready. Plain straight cruising with no recent steer no longer counter-steers, which
--- removes the remaining high-speed wobble. Trade-off: a bump off-course during steady
--- cruise is no longer auto-corrected (steer briefly to re-arm). See applyCounterSteer.
--- Counter-steer anti-oscillation (0.21.1): fixed a high-speed limit cycle (subtle
--- left/right wobble that grows and bleeds forward speed). Two pumps removed from
--- applyCounterSteer: (a) BRAKE-TO-ARREST -- a track brake only decelerates the hull's
--- spin, so once the yaw is already decelerating fast enough to coast back to straight
--- within COUNTERSTEER_LOOKAHEAD, the brake RELEASES instead of powering the hull through
--- to the other side; (b) the brake SIDE is now chosen from the current smoothed yaw rate
--- instead of the predicted value, so the lookahead can no longer flip sign near a
--- zero-crossing and brake the wrong track. Both stopped energy being added each cycle, so
--- the wobble decays instead of growing, and the constant alternating brake (the speed
--- loss) is gone. Tuning: raise COUNTERSTEER_LOOKAHEAD for a calmer/earlier release, lower
--- it to hold the correction closer to straight.
--- Counter-steer self-calibration + jerk rejection (0.21.0): the straight-line yaw
--- corrector now (a) LOW-PASSES the yaw rate before doing anything, so a brief jerk
--- from a bump/graze/terrain-clip is attenuated instead of slamming a track, and
--- (b) MEASURES each rig's natural yaw-noise floor and active yaw range live and
--- DERIVES the deadzone + full-authority yaw from them, so the same chip works on a
--- light buggy and a heavy tank with no per-vehicle yaw magnitudes to tune. The fixed
--- YAW_DEADZONE (20) and MAX_YAW_RATE (240) magic numbers are gone; the predictive
--- lead is computed from the SMOOTHED rate and clamped to one deadzone so a transient
--- can't push a quiet hull over threshold. A ~1.5s warmup calibrates before the first
--- correction. New knobs are dimensionless ratios / filter time constants only
--- (COUNTERSTEER_YAW_TAU, _DEADZONE_MARGIN, _SPAN_RATIO); removed COUNTERSTEER_KI and
--- COUNTERSTEER_ACCEL_SMOOTH. See applyCounterSteer.
--- Counter-steer reverted to yaw-rate damping + smooth brake ramp (0.20.0): the 0.19.x
--- HEADING HOLD experiment (hold the captured course, return to it after a spin) was
--- reverted -- it returned too hard to the wrong place. Back to the v0.18.x reactive
--- predictive corrector: damp the (lookahead-predicted) yaw RATE inside a deadzone, no
--- course memory. The ONE change kept from the experiment's intent: the old hard
--- minimum-brake FLOOR (max(MIN_BRAKE, prop)) that slammed 50% the instant yaw crossed
--- the deadzone -- the original "minimum too low -> left/right chatter" cause -- is
--- replaced by a SMOOTH proportional ramp (brake = pidNorm * brakePower) that rises from
--- 0 at the deadzone and passes what used to be the minimum without a step. Removed
--- COUNTERSTEER_MIN_BRAKE and all heading-hold knobs/state (HEADING_*, YAW_SMOOTH,
--- FLOOR_TIME, SIDE_HOLD, STICTION_YAW, RETURN_YAW, Course/Active/Side/PrevHeading...);
--- restored YAW_DEADZONE, MAX_YAW_RATE, COUNTERSTEER_KI/KD and the v0.18.x state.
--- Steering invert consolidation (0.18.3): the three manual INVERT_* knobs
--- (INVERT_BRAKE_STEER / INVERT_COUNTERSTEER / INVERT_REVERSE_STEER) become TWO
--- independent knobs. INVERT_STEERING flips the DRIVER A/D response (neutral steer +
--- brake steer); INVERT_COUNTERSTEERING flips ONLY the yaw auto-correction side.
--- They are deliberately separate because the common failure is "A/D is backwards
--- while the yaw correction is already correct" -- one must not drag the other.
--- Neutral steer now honors INVERT_STEERING (inverts steerDir at the source, flipping
--- pivot and braked side together); previously it had no manual override at all.
--- INVERT_COUNTERSTEERING defaults false and is a rarely-needed "just in case"
--- override (the auto detector usually gets the counter-steer side right).
+-- Per-tick perf (0.22.1): the per-tick engine-liveness check (enginesReady, an isValid()
+-- walk over every engine) is now throttled behind enginesReadyGated -- the full walk runs
+-- every ENGINE_RECHECK_TICKS (~0.3s) and the cached verdict covers the ticks between. On a
+-- multi-engine rig (up to ~14) that walk was the single largest avoidable per-tick cost,
+-- spent re-confirming engines that almost never die. Engine loss is rare and self-correcting
+-- (getEngineRPM falls back past a dead engine; a dead engine makes no torque), so the small
+-- detection latency is harmless; updateEngineVariables reseeds the cache on every refresh so a
+-- stale verdict can never respin the refresh gate. No behavior change for a healthy vehicle.
+-- (0.19.x-0.22.x counter-steer history -- heading hold, self-calibration, windowing,
+-- brake ramps -- removed as superseded; see the 0.23.0 note above. Chronology lives in
+-- the wiki page for this script.)
+-- Steering invert consolidation (0.18.3, revised 0.23.0): the old per-branch INVERT_*
+-- knobs collapsed to ONE manual flip, INVERT_STEERING, which flips the DRIVER A/D
+-- response (neutral steer inverts steerDir at the source; brake steer flips on
+-- AutoSteerInvert ~= INVERT_STEERING). As of 0.23.0 the yaw auto-correction shares
+-- that exact same flip (its separate knob was removed -- see above).
 -- INVERTED_TRANSFERS is untouched: a different layer (which physical transfer entity
--- is left vs right, also driving reverse-bite gear targeting). The reverse-only
--- steer flip (old INVERT_REVERSE_STEER) is dropped; reverse steers like forward.
+-- is left vs right). Reverse steers with the same polarity as forward.
 -- Steering side detection (0.18.2): transfer L/R discovery now prefers Base-local
 -- side positions instead of the main gearbox's local Y axis, so a rotated gearbox
 -- no longer forces the transfer-side invert on most dupes. Single dual-clutch
 -- gearboxes also infer whether the gearbox's Left/Right driveshaft attachments
 -- are physically swapped on the Base, then auto-apply that polarity to brake
--- steer and counter-steer. The manual INVERT_STEERING / INVERT_COUNTERSTEERING
--- knobs (see 0.18.3) remain as overrides when a weird chassis is still crossed.
+-- steer and counter-steer. The manual INVERT_STEERING knob (see 0.18.3) remains
+-- as the override when a weird chassis is still crossed.
 -- Perf (0.18.1): cut the steady-state per-tick cost (~300us -> target sub-100us).
 -- The per-tick drivetrain checks no longer call the ACF type predicates
 -- (acfIsEngine/acfIsGearbox -- each a sandboxed ACF call that re-runs IsACFEntity
@@ -91,11 +86,6 @@
 -- change-cache key (string garbage) on every write. resetChanged() is called on
 -- each drivetrain refresh so a relinked wirelink isn't suppressed by a stale
 -- role-keyed value. No behavior change; writes were already value-suppressed.
--- Predictive counter-steer: the straight-line yaw corrector now projects the
--- hull's yaw rate forward by COUNTERSTEER_LOOKAHEAD seconds (using smoothed
--- yaw acceleration) and corrects on that predicted value, so the brake leads
--- the slew instead of chasing it. Set COUNTERSTEER_LOOKAHEAD = 0 to revert to
--- the old purely reactive behavior.
 -- Death-hardening: every wirelink write is pcall-protected, because a wirelink
 -- to a dead entity throws "Object no longer valid" on any access (so an
 -- isValid(wl) probe cannot guard it -- the probe itself raises). The Pod
@@ -106,21 +96,22 @@
 --[[
 Tracked / wheeled ACF mobility controller.
 Inputs:  MainGearbox, Base, Pod wirelink.
-Outputs: LeftWeldLatch, RightWeldLatch.
+Outputs: LeftWeldLatch, RightWeldLatch (status only: they report the internal
+weld-latch state; the chip creates its own welds, no wiring needed).
 Engines are auto-discovered by recursively walking MainGearbox:acfLinks() through
 any depth of intermediate gearboxes / transfer cases (accumulating their ratios)
 and driven directly via their own wirelinks, so no Engine wire input or Throttle
-wire output is required.
+wire output is required. The same walk collects the drive wheels, which the chip
+welds to the Base while parked (see the weld-latch section) for a creep-free hold.
 
 Drive convention (applied in both neutral-steer and brake-steer branches):
   A / left  -> brake / disengage the LEFT side.
   D / right -> brake / disengage the RIGHT side.
 The chip auto-detects the physical side of transfers and dual-clutch outputs
 from Base-local positions. If A/D driver steering comes out backwards on a given
-chassis, flip INVERT_STEERING. The yaw auto-correction has its own independent
-"just in case" INVERT_COUNTERSTEERING knob (you should rarely need it, since the
-detector handles its side). Flip INVERTED_TRANSFERS only if the auto transfer-side
-guess itself is wrong.
+chassis, flip INVERT_STEERING; the straight-line yaw auto-correction shares that
+same flip, so fixing A/D fixes the correction side with it. Flip
+INVERTED_TRANSFERS only if the auto transfer-side guess itself is wrong.
 ]]--
 
 require("allylib/simple_wire_helper.txt")
@@ -148,11 +139,23 @@ SPEEDCONV         = 1 / (39.3701 * 3.6)
 THINK_DT          = 0.1
 WHEEL_DIAMETER    = 19.5 * 2
 GEAR_SHIFT_MARGIN = 0.95
-IDLE_THROTTLE     = 20
+IDLE_THROTTLE     = 0
 
-MAX_BRAKE_POWER  = 100
+-- Dynamic-brake scale is MOD-AWARE. ACF-3's Brake input removes Brake/100 of a wheel's
+-- spin per tick (values ~100 = full braking); ACE's Brake is a torque (Vel * Inertia *
+-- Brake / 5, acf_gearbox ActWheel), so ~1 is already full and 100 spazzes the wheels.
+-- MAX_BRAKE_POWER is resolved from these once at startup (see IS_ACE below).
+BRAKE_STRENGTH_ACF = 100   -- ACF-3 spin-removal scale
+BRAKE_STRENGTH_ACE = 1     -- ACE torque-brake scale
 SCALE_BRAKES     = false
 BRAKE_SPEED_GATE = 50      -- km/h
+
+-- Weld-latch braking: the dynamic brake above only bleeds wheel SPIN (friction-limited,
+-- so heavy rigs creep at a "stop"); the real full stop / hold -- what the ACF all-in-one
+-- controller does with SetLatches -- is welding each drive wheel to the Base while
+-- parked. Engaged only on a no-input near-stop, removed before any throttle applies.
+DISABLE_WELD_BRAKE = false -- true = spin-brake only (parity with the AIO's toggle)
+WELD_STOP_SPEED    = 4     -- km/h; below this with no input, the weld latches engage
 
 HAS_WHEELS                   = false
 DISABLE_NEUTRAL_STEER        = false
@@ -160,32 +163,17 @@ AUTO_DETECT_STEERING_SIDE    = true   -- infer physical L/R sides from Base-loca
 INVERTED_TRANSFERS           = false  -- manual transfer-side override after auto-detect/fallback
 INVERT_STEERING              = true   -- flip if A/D driver steering responds the wrong way
 
--- Counter-steer only runs when driving straight (throttle, no steering input): it
--- damps the hull's yaw RATE so the rig tracks straight -- reactive, no course memory.
---
--- SELF-CALIBRATING / general across rigs: the chip MEASURES each vehicle's natural
--- yaw-noise floor and active yaw range live (CounterSteerNoiseFloor / YawScale,
--- updated inside applyCounterSteer) and DERIVES the deadzone and full-authority yaw
--- from them, so there are NO per-vehicle yaw magnitudes (deg/s) to tune -- the same
--- chip suits a light buggy and a heavy tank. The knobs below are dimensionless
--- shape/strength ratios and filter time constants (seconds); both are rig-independent.
---
--- Small-jerk rejection: the raw yaw rate is LOW-PASSED (COUNTERSTEER_YAW_TAU) before
--- anything else, so a brief spike from a bump/graze/terrain-clip is attenuated instead
--- of slamming a track. The predictive lead is computed from the SMOOTHED rate and
--- clamped to one deadzone, so a transient can't shove a quiet hull past the threshold.
-COUNTERSTEER_STRENGTH        = 1.0   -- overall response gain (dimensionless)
-COUNTERSTEER_KD              = 0.1   -- derivative damping (dimensionless)
-COUNTERSTEER_YAW_TAU         = 0.20  -- yaw-rate low-pass time constant (s); higher = more jerk rejection, more lag
-COUNTERSTEER_LOOKAHEAD       = 0.15  -- predictive lead (s) on the smoothed rate; 0 = purely reactive
-COUNTERSTEER_DEADZONE_MARGIN = 2.5   -- deadzone = measured noise floor * this (ignore wobble/jerks below it)
-COUNTERSTEER_SPAN_RATIO      = 4.0   -- until a bigger slew is seen, brake saturates near deadzone * this
-COUNTERSTEER_WINDOW          = 1.0   -- seconds of active correction AFTER the driver releases A/D; 0 = never auto-correct. Calibration keeps running outside the window; plain straight cruising with no recent steer never counter-steers (kills the high-speed limit cycle).
-
--- "Reverse bite": once the correction saturates, flip a transfer-side into reverse for
--- a harder bite. THRESHOLD of 1 disables it; 0 always engages once correcting.
-ACTUAL_COUNTERSTEER_THRESHOLD  = 0.5
-ACTUAL_COUNTERSTEER_ENGAGEMENT = 1.0
+-- Flat straight-line yaw corrector (v0.23.0). Brake is proportional to how far the
+-- hull's yaw RATE exceeds a fixed deadband X; below X nothing brakes, so the hull
+-- coasts and the old constant left/right chatter is gone. Always-on while driving
+-- straight (no post-steer window). The brake side is tied to the driver's A/D steering
+-- convention (INVERT_STEERING), so if A/D steers correctly, this corrects correctly.
+COUNTERSTEER_THRESHOLD = 10.0  -- X: yaw-rate deadband (deg/s). Below this, ZERO brake. Raise to
+                               -- ignore more wobble; this is the primary anti-chatter dial.
+COUNTERSTEER_GAIN      = 2.0   -- brake % per deg/s of yaw ABOVE X (authority). e.g. X=10, gain=2
+                               -- -> a 60 deg/s spin (50 over) commands 100% brake. "1:1" = gain 1.
+COUNTERSTEER_YAW_TAU   = 0.10  -- LIGHT sensor de-noise low-pass only (s). Keep small; the old 0.5
+                               -- added lag. Set 0 for raw yaw rate.
 
 CLUTCH_START = 0.8 -- start releasing clutch once RPM hits PowerMin * this
 DEBUG_GEARS  = false
@@ -207,27 +195,28 @@ REVERSE_TRANSFER_GEAR = 2
 -- cycles; this just caps pathologically deep link graphs.
 MAX_DRIVETRAIN_DEPTH  = 16
 SIDE_DETECT_EPSILON   = 1 -- GU; side split must be clearer than this to trust it
-INVERT_COUNTERSTEERING       = false  -- "just in case" flip for the yaw auto-correction side
 INLINE_TRANSFERS             = true   -- transfers expose one "Gear" field (stock ACF)
 
+-- ACE vs ACF-3 detection (for the dynamic-brake scale above). ACE's Starfall lib
+-- registers entity methods ACF-3 does not have (acfPropArmor / acfHeat); entity
+-- methods live on a shared methods table, so probing them on chip() works without any
+-- ACF entity present. (acfCurVersion is E2-only in ACE -- not usable from Starfall.)
+-- pcall'd so a future SF that throws on unknown-method indexing can't kill startup;
+-- false on a no-ACF server, where the chip just stays fail-closed anyway.
+local aceOk, aceFound = pcall(function()
+    local c = chip()
+    return c.acfPropArmor ~= nil or c.acfHeat ~= nil
+end)
+IS_ACE = aceOk and aceFound == true
+MAX_BRAKE_POWER = IS_ACE and BRAKE_STRENGTH_ACE or BRAKE_STRENGTH_ACF
+
 ----------------------------------------------------------------------
--- Counter-steer filter coefficients (derived, don't tune)
+-- Counter-steer filter coefficient (derived, don't tune)
 -- csAlpha turns a time constant (seconds) into the EMA factor for the fixed THINK_DT
--- tick. These are properties of the FILTERS, not per-rig tuning: the yaw low-pass and
--- accel smoothing reject jerks; the noise floor falls fast / rises slow so an
--- occasional slew can't inflate it; the yaw scale rises fast / falls slow so it tracks
--- the rig's real slew magnitude. The deadzone and response scale are then DERIVED from
--- those two measured envelopes (see applyCounterSteer).
+-- tick. Only the light de-noise low-pass survives the 0.23.0 flat rework.
 ----------------------------------------------------------------------
 local function csAlpha(tau) return THINK_DT / (tau + THINK_DT) end
-local CS_YAW_ALPHA        = csAlpha(COUNTERSTEER_YAW_TAU)
-local CS_ACCEL_ALPHA      = csAlpha(0.30)
-local CS_NOISE_FALL_ALPHA = csAlpha(1.0)   -- floor drops quickly toward a quiet sample
-local CS_NOISE_RISE_ALPHA = csAlpha(8.0)   -- ...but climbs slowly, so a slew can't inflate it
-local CS_SCALE_RISE_ALPHA = csAlpha(0.30)  -- scale jumps up on a real slew
-local CS_SCALE_FALL_ALPHA = csAlpha(3.0)   -- ...and decays slowly back toward the floor
-local CS_WARM_ALPHA       = csAlpha(0.30)  -- fast symmetric tracking during the warmup window
-local CS_WARMUP_TICKS     = 15             -- straight-driving ticks (~1.5s) to calibrate before correcting
+local CS_YAW_ALPHA = csAlpha(COUNTERSTEER_YAW_TAU)
 
 ----------------------------------------------------------------------
 -- Mutable state
@@ -241,6 +230,9 @@ EngineThrottleSlots           = {}  -- stable changed()-cache keys per engine wi
 EngineActiveSlots             = {}
 EngineCount, EngineWeight     = 0, 0
 EngineReady                   = false
+ENGINE_RECHECK_TICKS          = 3      -- full engine-validity walk runs every Nth tick; cached between (see enginesReadyGated)
+EnginesReadyCached            = false  -- last full enginesReady() verdict, reused between walks
+EngineRecheckCountdown        = 0      -- ticks remaining until the next full walk
 PowerMin, PowerMax            = 0, 0
 BiteRPM, ReleaseRPM           = 0, 0
 TransferRatio                 = 1
@@ -263,15 +255,14 @@ OutputLeftGear, OutputRightGear     = FORWARD_TRANSFER_GEAR, FORWARD_TRANSFER_GE
 OutputLeftClutch, OutputRightClutch = CLUTCH_FULL, CLUTCH_FULL
 OutputLeftBrake, OutputRightBrake   = MAX_BRAKE_POWER, MAX_BRAKE_POWER
 
-CounterSteerYawF       = 0     -- EMA low-passed yaw rate (deg/s); rejects small jerks
-CounterSteerPrevYawF   = 0     -- last tick's smoothed yaw, for accel from the smoothed signal
-CounterSteerYawAccel   = 0     -- EMA-smoothed yaw acceleration (deg/s^2)
-CounterSteerPrevError  = 0     -- last tick's |error| above the deadzone, for the D term
-CounterSteerNoiseFloor = 0     -- MEASURED quiet-drive |yaw| floor -> auto deadzone basis
-CounterSteerYawScale   = 0     -- MEASURED active |yaw| range -> auto normalization basis
-CounterSteerSamples    = 0     -- straight-drive ticks counted toward calibration warmup
-CounterSteerWarm       = false -- false until a prior smoothed-yaw sample exists this engagement
-CounterSteerWindow     = 0     -- seconds of active-correction remaining; armed to COUNTERSTEER_WINDOW while steering, counts down once A/D is released
+CounterSteerYawF = 0      -- lightly low-passed yaw rate (deg/s)
+CounterSteerWarm = false  -- false until the low-pass is seeded this engagement
+CounterSteerSide = 0      -- committed brake side: +1 right, -1 left, 0 = coasting in deadband
+
+Wheels, WheelHas = {}, {} -- discovered drive-wheel entities (list + dedupe set)
+WheelCount       = 0
+WeldLatches      = {}     -- wheel entity -> SF weld constraint (the parked hold)
+Latched          = false  -- true while the weld latches are engaged
 
 EngineStateDirty = true
 local function markDrivetrainDirty() EngineStateDirty = true end
@@ -395,8 +386,11 @@ local function writeWirelinkOutputs()
 end
 
 local function writeOutputs()
-    LeftWeldLatch  = OutputLeftBrake  > 0 and 1 or 0
-    RightWeldLatch = OutputRightBrake > 0 and 1 or 0
+    -- Status pins only (kept for wire-contract compat): they report the REAL internal
+    -- weld-latch state. The old OutputLeftBrake > 0 coupling mis-fired on steering and
+    -- counter-steer; the chip now makes its own welds, so nothing needs to wire these.
+    local latched = Latched and 1 or 0
+    LeftWeldLatch, RightWeldLatch = latched, latched
 
     -- One pcall guards the whole write batch (see writeWirelinkOutputs note).
     pcall(writeWirelinkOutputs)
@@ -427,10 +421,6 @@ end
 
 local function addTurnBrake(turnDir, brake, clutch)
     if turnDir > 0 then addRightSide(brake, clutch) else addLeftSide(brake, clutch) end
-end
-
-local function flipTransferGear(g)
-    return g == FORWARD_TRANSFER_GEAR and REVERSE_TRANSFER_GEAR or FORWARD_TRANSFER_GEAR
 end
 
 ----------------------------------------------------------------------
@@ -516,6 +506,57 @@ local function swapTransfers()
 end
 
 ----------------------------------------------------------------------
+-- Weld latches (parked hold)
+-- Mirrors the ACF all-in-one controller's SetLatches: while parked, each drive wheel
+-- is welded to the Base (constraint.weld, force_lim 0 = unbreakable, nocollided) so
+-- the rig holds with zero creep at any weight; the welds are removed before any
+-- throttle applies. Starfall auto-removes chip-created constraints when the chip is
+-- removed/restarted, so latches cannot outlive the chip. Welding needs the
+-- constraints.weld privilege plus ownership of wheel and Base; on a foreign-owned rig
+-- the pcalls swallow the denial and the chip degrades to spin-brake-only.
+----------------------------------------------------------------------
+local constraint_weld = constraint.weld
+
+local function isWheel(ent)
+    if not isValid(ent) then return false end
+    if isEngine(ent) or isGearbox(ent) or isTransferCase(ent) then return false end
+    -- A driven link that isn't drivetrain is a wheel. Require a live physics object
+    -- because constraint.weld only accepts MOVETYPE_VPHYSICS entities.
+    return isValid(ent:getPhysicsObject())
+end
+
+local function addWheel(ent)
+    if WheelHas[ent] then return end
+    WheelHas[ent] = true
+    WheelCount = WheelCount + 1
+    Wheels[WheelCount] = ent
+end
+
+-- Engage/disengage all latches. Latched == engage is a no-op by invariant: Latched is
+-- only ever set true by the engage sweep and false by the disengage sweep, so
+-- Latched == false means no live weld handles exist. A wheel that died while latched
+-- loses its constraint with it (auto-removed); the handle is dropped on disengage.
+local function setWeldLatches(engage)
+    if DISABLE_WELD_BRAKE then engage = false end
+    if engage == Latched then return end
+    if engage and not isInputEntity(Base) then return end
+    for i = 1, WheelCount do
+        local w = Wheels[i]
+        local held = WeldLatches[w]
+        if engage then
+            if isValid(w) and not (held and held:isValid()) then
+                local ok, c = pcall(constraint_weld, w, Base, 0, 0, 0, true)
+                WeldLatches[w] = (ok and c) or nil
+            end
+        else
+            if held and held:isValid() then pcall(held.remove, held) end
+            WeldLatches[w] = nil
+        end
+    end
+    Latched = engage
+end
+
+----------------------------------------------------------------------
 -- Engine bookkeeping
 ----------------------------------------------------------------------
 local function containsEntity(tbl, ent)
@@ -579,6 +620,11 @@ local function discoverEnginesFrom(node, ratioToMain, visited, depth)
             -- Engine RPM passes through `link` before reaching `node`, so `link`'s
             -- current total ratio multiplies into the engine -> CVT reduction.
             discoverEnginesFrom(link, ratioToMain * gearboxCurrentRatio(link), visited, depth + 1)
+        elseif isWheel(link) then
+            -- Gearbox/transfer links that are neither engines nor gearboxes are the
+            -- drive wheels (both ACF-3 and ACE list them in acfLinks). Collected for
+            -- the parked-hold weld latches.
+            addWheel(link)
         end
     end
 end
@@ -589,14 +635,35 @@ local function discoverEngines()
     discoverEnginesFrom(MainGearbox, 1, visited, 0)
 end
 
+-- Authoritative engine-liveness walk: every engine still valid and wired. Run on every
+-- drivetrain refresh (updateEngineVariables) and, throttled, by enginesReadyGated below.
+-- isValid, not isEngine: addEngine already proved these are ACF engines, and a still-valid
+-- engine is still an engine.
 local function enginesReady()
     if EngineCount < 1 then return false end
     for i = 1, EngineCount do
-        -- isValid, not isEngine: addEngine already proved these are ACF engines.
-        -- A still-valid engine is still an engine; this runs every tick.
         if not isValid(Engines[i]) or EngineWLs[i] == nil then return false end
     end
     return true
+end
+
+-- Per-tick gate over enginesReady(). The walk above calls isValid() on every engine; on a
+-- multi-engine rig (discovery supports up to ~14) that is the single largest avoidable
+-- per-tick cost, spent almost entirely re-confirming engines that are still alive. Engine
+-- loss mid-drive is rare AND self-correcting -- getEngineRPM() already falls back past a dead
+-- ActiveEngine, and a dead engine makes no torque so the hull can't move on it -- so the full
+-- walk only needs to run every ENGINE_RECHECK_TICKS; the cached verdict covers the ticks
+-- between. Worst-case detection latency is ENGINE_RECHECK_TICKS * THINK_DT (~0.3s).
+-- updateEngineVariables reseeds the cache on every refresh, so a stale pre-refresh verdict can
+-- never re-trigger the refresh gate.
+local function enginesReadyGated()
+    if EngineRecheckCountdown > 0 then
+        EngineRecheckCountdown = EngineRecheckCountdown - 1
+        return EnginesReadyCached
+    end
+    EngineRecheckCountdown = ENGINE_RECHECK_TICKS
+    EnginesReadyCached = enginesReady()
+    return EnginesReadyCached
 end
 
 -- RPM is read once per tick and used only for clutch-release timing and the idle
@@ -666,6 +733,13 @@ end
 ----------------------------------------------------------------------
 local function resetDrivetrainState()
     EngineStateDirty = false
+    -- Drop any parked-hold welds BEFORE the wheel list is cleared, so a relinked or
+    -- rebuilt drivetrain never leaks welds or holds stale wheels.
+    setWeldLatches(false)
+    WheelCount  = 0
+    WheelHas    = {}
+    WeldLatches = {}
+    clearArray(Wheels)
     MainWL, LeftWL, RightWL     = nil, nil, nil
     LeftTransfer, RightTransfer = nil, nil
     ActiveEngine                = nil
@@ -677,10 +751,6 @@ local function resetDrivetrainState()
     DetectedDualClutch          = false
     AutoSteerInvert             = false
     EngineReady                 = false
-    -- Drop per-rig counter-steer calibration so a new build/relink recalibrates its
-    -- own yaw-noise floor and slew range instead of inheriting the previous drivetrain's.
-    CounterSteerNoiseFloor, CounterSteerYawScale = 0, 0
-    CounterSteerSamples         = 0
     GearCount, ReverseGears     = 0, 0
     PrevWrittenGear             = nil
     clearArray(Engines)
@@ -856,23 +926,24 @@ local function updateEngineVariables()
     CanNeutralSteer    = transfers >= 2 and LeftWL ~= nil and RightWL ~= nil
     DetectedDualClutch = not CanNeutralSteer and isDualClutch(MainGearbox)
     if DetectedDualClutch then detectDualClutchSteerSide() end
-    EngineReady        = MainWL ~= nil and enginesReady() and PowerMax > 0
+    -- Reseed the throttled per-tick liveness cache from this authoritative walk so
+    -- enginesReadyGated() can't serve a pre-refresh verdict (which would respin the gate).
+    EnginesReadyCached     = enginesReady()
+    EngineRecheckCountdown = ENGINE_RECHECK_TICKS
+    EngineReady        = MainWL ~= nil and EnginesReadyCached and PowerMax > 0
         and GearCount > 0 and (transfers < 2 or CanNeutralSteer)
 end
 
 ----------------------------------------------------------------------
 -- Per-tick output stages
 ----------------------------------------------------------------------
--- Clear per-engagement counter-steer state only. The low-pass reseeds from the raw
--- rate on the next engaged tick (CounterSteerWarm = false), so a stale yaw from before
--- a steer/coast gap can't inject a spike. NoiseFloor / YawScale / Samples are per-rig
--- CALIBRATION and intentionally PERSIST across steer/coast gaps -- only a drivetrain
--- refresh (resetDrivetrainState) clears them.
+-- Clear per-engagement counter-steer state. The low-pass reseeds from the raw rate on
+-- the next engaged tick (CounterSteerWarm = false), so a stale yaw from before a
+-- steer/coast gap can't inject a spike.
 local function resetCounterSteer()
-    CounterSteerYawF, CounterSteerPrevYawF = 0, 0
-    CounterSteerYawAccel                   = 0
-    CounterSteerPrevError                  = 0
-    CounterSteerWarm                       = false
+    CounterSteerYawF = 0
+    CounterSteerWarm = false
+    CounterSteerSide = 0
 end
 
 local function applyFailClosed()
@@ -881,6 +952,9 @@ local function applyFailClosed()
     OutputLeftGear, OutputRightGear = FORWARD_TRANSFER_GEAR, FORWARD_TRANSFER_GEAR
     OutputThrottle = 0
     setBothSides(MAX_BRAKE_POWER, CLUTCH_FULL)
+    -- Keep any parked-hold welds while the drivetrain is missing (holding is safe and
+    -- a dead wheel's weld auto-removes), but never hold against an invalid Base.
+    if not isInputEntity(Base) then setWeldLatches(false) end
     resetCounterSteer()
 end
 
@@ -935,11 +1009,11 @@ end
 local function applyNeutralSteer(driveDir, steerDir, brakePower, hasDrive, hasSteer)
     -- A/D driver-steering flip. Inverting steerDir at the source flips both the
     -- pivot spin direction and the braked side together, so A/D respond the other
-    -- way consistently. This is independent of INVERT_COUNTERSTEERING (the yaw
-    -- auto-correction side), so fixing backwards A/D never disturbs a counter-steer
-    -- that already works. (Neutral steer's physical side comes from the transfer
-    -- assignment, so it does not consult AutoSteerInvert -- that is the dual-clutch/
-    -- brake-steer path; INVERTED_TRANSFERS is the transfer-side fix.)
+    -- way consistently. The yaw auto-correction (applyCounterSteer) deliberately
+    -- shares this same flip, so fixing backwards A/D fixes the correction side with
+    -- it. (Neutral steer's physical side comes from the transfer assignment, so it
+    -- does not consult AutoSteerInvert -- that is the dual-clutch/brake-steer path;
+    -- INVERTED_TRANSFERS is the transfer-side fix.)
     if INVERT_STEERING then steerDir = -steerDir end
 
     if not hasDrive and hasSteer then
@@ -982,134 +1056,49 @@ local function applyBrakeSteer(driveDir, steerDir, brakePower, hasDrive, hasStee
     addTurnBrake(turnDir, brakePower, CLUTCH_FULL)
 end
 
-local function applyCounterSteer(driveDir, brakePower, applyBrake)
+-- Flat straight-line yaw corrector. Brakes ONE track proportional to how far the hull's
+-- yaw rate exceeds COUNTERSTEER_THRESHOLD, on the SAME side convention as A/D steering.
+-- A real deadband + a side commitment that only changes through the deadband kill the
+-- old left/right chatter.
+local function applyCounterSteer(driveDir, brakePower)
     local yawRate = Base:getAngleVelocity().z
 
-    -- 1) Low-pass the yaw RATE. A "small jerk" (bump, graze, terrain clip) is a brief
-    -- high-magnitude yaw spike; the EMA attenuates it while passing a sustained slew.
-    -- Seed from the raw rate on the first engaged tick so the filter doesn't lag in
-    -- from 0 after every steer/coast gap.
+    -- 1) Light de-noise low-pass (seed on first engaged tick so it doesn't lag in from 0).
     if not CounterSteerWarm then
-        CounterSteerYawF     = yawRate
-        CounterSteerPrevYawF = yawRate
-        CounterSteerYawAccel = 0
-        CounterSteerWarm     = true
+        CounterSteerYawF = yawRate
+        CounterSteerWarm = true
     else
         CounterSteerYawF = CounterSteerYawF + (yawRate - CounterSteerYawF) * CS_YAW_ALPHA
     end
 
-    -- 2) Yaw acceleration from the SMOOTHED rate (not the raw rate), so a jerk the
-    -- low-pass already rejected can't reappear as a huge acceleration spike.
-    local rawAccel = (CounterSteerYawF - CounterSteerPrevYawF) / THINK_DT
-    CounterSteerPrevYawF = CounterSteerYawF
-    CounterSteerYawAccel = CounterSteerYawAccel + (rawAccel - CounterSteerYawAccel) * CS_ACCEL_ALPHA
+    local y  = CounterSteerYawF
+    local ay = math.abs(y)
 
-    local mag = math.abs(CounterSteerYawF)
-
-    -- 3) Live per-rig calibration, measured while driving straight (exactly when this
-    -- runs). A short warmup tracks both envelopes fast & symmetric so they reach the
-    -- rig's ballpark before we ever brake; afterwards the noise floor falls fast / rises
-    -- slow (sits at the quiet wobble level, not inflated by a slew) and the yaw scale
-    -- rises fast / falls slow (tracks how hard the rig actually slews).
-    if CounterSteerSamples < CS_WARMUP_TICKS then
-        CounterSteerSamples    = CounterSteerSamples + 1
-        CounterSteerNoiseFloor = CounterSteerNoiseFloor + (mag - CounterSteerNoiseFloor) * CS_WARM_ALPHA
-        CounterSteerYawScale   = CounterSteerYawScale   + (mag - CounterSteerYawScale)   * CS_WARM_ALPHA
-        CounterSteerPrevError  = 0
-        return  -- don't correct on a cold, un-calibrated estimate
-    end
-
-    if mag < CounterSteerNoiseFloor then
-        CounterSteerNoiseFloor = CounterSteerNoiseFloor + (mag - CounterSteerNoiseFloor) * CS_NOISE_FALL_ALPHA
-    else
-        CounterSteerNoiseFloor = CounterSteerNoiseFloor + (mag - CounterSteerNoiseFloor) * CS_NOISE_RISE_ALPHA
-    end
-    if mag > CounterSteerYawScale then
-        CounterSteerYawScale = CounterSteerYawScale + (mag - CounterSteerYawScale) * CS_SCALE_RISE_ALPHA
-    else
-        CounterSteerYawScale = CounterSteerYawScale + (mag - CounterSteerYawScale) * CS_SCALE_FALL_ALPHA
-    end
-
-    -- Outside the post-steer active window: the calibration above (yaw smoothing, accel,
-    -- warmup, noise/scale envelopes) still runs so the next A/D release is ready, but we
-    -- apply NO brake. This is what limits auto-correction to COUNTERSTEER_WINDOW seconds
-    -- after the driver lets go of A/D, so steady straight cruising can't pump a limit cycle.
-    if not applyBrake then
-        CounterSteerPrevError = 0
+    -- 2) Real deadband: inside X, apply NO brake and DROP the side commitment. The hull
+    -- coasts, so it can settle within +/-X without a single left/right alternation.
+    if ay <= COUNTERSTEER_THRESHOLD then
+        CounterSteerSide = 0
         return
     end
 
-    -- 4) Derive the deadzone and full-authority yaw from the measured envelopes -- no
-    -- per-vehicle yaw magnitudes. normRef is the yaw at which the brake reaches full
-    -- authority (with STRENGTH = 1): whichever is larger, the rig's observed slew range
-    -- or deadzone*SPAN so a rig that hasn't shown a big slew yet still ramps over a
-    -- sensible span. The trailing 1 is purely a divide-by-zero guard, not a tuning value.
-    local deadzone = CounterSteerNoiseFloor * COUNTERSTEER_DEADZONE_MARGIN
-    local normRef  = math.max(CounterSteerYawScale, deadzone * COUNTERSTEER_SPAN_RATIO, 1)
+    -- 3) Flat proportional brake above X (no prediction, no floor, no window).
+    local correctionBrake = clampValue((ay - COUNTERSTEER_THRESHOLD) * COUNTERSTEER_GAIN, 0, brakePower)
 
-    -- 5) Tamed predictive lead: anticipate the slew but clamp the feedforward to one
-    -- deadzone so a transient acceleration can never push a quiet hull past threshold.
-    local lead         = clampValue(CounterSteerYawAccel * COUNTERSTEER_LOOKAHEAD, -deadzone, deadzone)
-    local yawPredicted = CounterSteerYawF + lead
-    local yawAbs       = math.abs(yawPredicted)
+    -- 4) Side tied to the A/D steering convention (NOT a separate invert), so if A/D
+    -- steers correctly on a rig, counter-steer corrects correctly by construction.
+    -- driveDir handles reverse; AutoSteerInvert ~= INVERT_STEERING is the exact flip
+    -- applyBrakeSteer uses.
+    local yawWhileDriving = y * driveDir
+    if AutoSteerInvert ~= INVERT_STEERING then yawWhileDriving = -yawWhileDriving end
+    local wantSide = (yawWhileDriving < 0) and 1 or -1   -- +1 = right track, -1 = left (addTurnBrake turnDir)
 
-    if yawAbs <= deadzone then
-        CounterSteerPrevError = 0
-        return
-    end
+    -- 5) Anti-alternation: commit to a side on leaving the deadband and HOLD it. To
+    -- reverse yaw the rate must pass back through 0 (hence through the deadband, where
+    -- step 2 clears the commitment), so this can never brake the wrong way -- it only
+    -- prevents a direct left->right flip during a single excursion (the ping-pong).
+    if CounterSteerSide == 0 then CounterSteerSide = wantSide end
 
-    -- 5b) Brake-to-arrest: a track brake can only DECELERATE the hull's spin -- held past
-    -- the point the spin would coast back to straight on its own, it powers the hull
-    -- THROUGH straight to the other side, which is what pumps the left/right wobble at
-    -- speed (subtle -> a lot) and bleeds forward speed via the constant alternating brake.
-    -- If the yaw is already decelerating fast enough to reach straight within the lookahead,
-    -- RELEASE and let momentum carry it in. Uses the unclamped predicted arrest (yaw and
-    -- yaw-accel opposing, |accel|*lookahead covering the current rate) so it triggers even
-    -- mid-slew, unlike the jerk-clamped magnitude path above. Raising COUNTERSTEER_LOOKAHEAD
-    -- releases earlier (calmer); lowering it holds the brake closer to straight (tighter).
-    if CounterSteerYawAccel * CounterSteerYawF < 0
-        and math.abs(CounterSteerYawAccel) * COUNTERSTEER_LOOKAHEAD >= mag then
-        CounterSteerPrevError = 0
-        return
-    end
-
-    -- 6) Proportional response ramps from 0 AT the deadzone up to full at normRef (no
-    -- step at the boundary), plus a derivative term that damps without windup.
-    local errAbs  = yawAbs - deadzone
-    local span    = normRef - deadzone
-    local pNorm   = span > 0 and (errAbs / span) or 1
-    local dNorm   = ((errAbs - CounterSteerPrevError) / THINK_DT) / normRef
-    local pidNorm = clampValue(pNorm * COUNTERSTEER_STRENGTH + dNorm * COUNTERSTEER_KD, 0, 1)
-    CounterSteerPrevError = errAbs
-
-    local correctionBrake = pidNorm * brakePower
-
-    local reverseBiteActive = false
-    if CanNeutralSteer
-        and ACTUAL_COUNTERSTEER_ENGAGEMENT > 0
-        and ACTUAL_COUNTERSTEER_THRESHOLD < 1 then
-        local biteRange  = 1 - ACTUAL_COUNTERSTEER_THRESHOLD
-        local biteScale  = clampValue(ACTUAL_COUNTERSTEER_ENGAGEMENT, 0, 1)
-        local biteAmount = clampValue((pidNorm - ACTUAL_COUNTERSTEER_THRESHOLD) / biteRange, 0, 1) * biteScale
-        reverseBiteActive = biteAmount > 0
-    end
-
-    -- Side from the CURRENT smoothed rate, NOT the predicted value: letting the lookahead
-    -- choose the side lets it flip sign near a zero-crossing and brake the WRONG track,
-    -- which adds spin energy and pumps the oscillation. (Past the brake-to-arrest gate the
-    -- hull is worsening/steady, so the current rate and predicted share a sign anyway --
-    -- this only removes the destabilizing near-zero flip.)
-    local yawWhileDriving = CounterSteerYawF * driveDir
-    if AutoSteerInvert ~= INVERT_COUNTERSTEERING then yawWhileDriving = -yawWhileDriving end
-
-    -- Match brake-steer convention: right correction uses right brake.
-    if yawWhileDriving < 0 then
-        addRightSide(correctionBrake, CLUTCH_FULL)
-        if reverseBiteActive then OutputRightGear = flipTransferGear(OutputRightGear) end
-    else
-        addLeftSide(correctionBrake, CLUTCH_FULL)
-        if reverseBiteActive then OutputLeftGear = flipTransferGear(OutputLeftGear) end
-    end
+    addTurnBrake(CounterSteerSide, correctionBrake, CLUTCH_FULL)
 end
 
 ----------------------------------------------------------------------
@@ -1119,7 +1108,7 @@ local function needsDrivetrainRefresh()
     if EngineStateDirty
         or MainGearbox ~= PrevMainGearbox
         or not isValid(MainGearbox)   -- isGearbox re-check happens in updateEngineVariables
-        or not enginesReady()
+        or not enginesReadyGated()    -- throttled engine-liveness walk (see enginesReadyGated)
         or not EngineReady
         or MainWL == nil then
         return true
@@ -1172,8 +1161,9 @@ local function mainLogic()
     -- 4) Reset per-tick side gears (steering branches override).
     OutputLeftGear, OutputRightGear = FORWARD_TRANSFER_GEAR, FORWARD_TRANSFER_GEAR
 
-    -- 5) Idle-while-parked: warm engine without letting it move.
+    -- 5) Idle-while-parked: warm engine without letting it move; weld latches hold it.
     if not hasInput and speed < 1 and rpm < BiteRPM then
+        setWeldLatches(true)
         applyIdle()
         writeOutputs()
         return
@@ -1185,9 +1175,16 @@ local function mainLogic()
     setBothSides(brakePower, CLUTCH_FULL)
 
     if hasInput then
+        -- Drop the parked-hold welds BEFORE any throttle: a wheel still welded to the
+        -- Base when torque applies means the rig can't move.
+        setWeldLatches(false)
         OutputThrottle = 100
         setBothSides(0, clutchReleaseFromRPM(rpm))
     else
+        -- No input: the spin-brake bleeds the motion; once nearly stopped the weld
+        -- latches take the final hold (zero creep at any weight). A rig pushed or
+        -- rolling above the gate is never held rigid mid-motion.
+        setWeldLatches(speed < WELD_STOP_SPEED)
         OutputThrottle = IDLE_THROTTLE
     end
 
@@ -1201,17 +1198,11 @@ local function mainLogic()
         applyBrakeSteer(driveDir, steerDir, brakePower, hasDrive, hasSteer, speed, steerOnlyDrive)
     end
 
-    -- 9) Straight-line yaw correction (tracked vehicles, driving, no steer input), but
-    -- only for COUNTERSTEER_WINDOW seconds AFTER the driver releases A/D. While steering,
-    -- the window is held armed; on release it counts down and correction is live; once it
-    -- elapses the chip stops braking (calibration keeps running) so plain straight cruising
-    -- never pumps a high-speed limit cycle.
+    -- 9) Straight-line yaw correction (tracked, driving, no A/D steer). Always-on flat
+    -- corrector; see applyCounterSteer.
     if not HAS_WHEELS and hasDrive and not hasSteer then
-        local windowActive = CounterSteerWindow > 0
-        if windowActive then CounterSteerWindow = CounterSteerWindow - THINK_DT end
-        applyCounterSteer(driveDir, brakePower, windowActive)
+        applyCounterSteer(driveDir, brakePower)
     else
-        if hasSteer then CounterSteerWindow = COUNTERSTEER_WINDOW else CounterSteerWindow = 0 end
         resetCounterSteer()
     end
 
@@ -1221,20 +1212,20 @@ end
 
 -- High-precision monotonic clock for the diagnostic. Prefer systime; fall back
 -- to realtime if this SF build doesn't expose it (both return seconds).
-local _systime = timer.systime or timer.realtime
+local timer_systime = timer.systime or timer.realtime
 
 timer.create("AMH_mainLogicLoop", THINK_DT, 0, function()
     if not DEBUG_PERF then return mainLogic() end
 
-    local t0 = _systime()
+    local t0 = timer_systime()
     mainLogic()
-    local dt = _systime() - t0
+    local dt = timer_systime() - t0
 
     PerfAccum = PerfAccum + dt
     if dt > PerfMax then PerfMax = dt end
     PerfCount = PerfCount + 1
 
-    local now = _systime()
+    local now = timer_systime()
     if PerfNextPrint == 0 then PerfNextPrint = now + 1 end
     if now >= PerfNextPrint then
         print(string.format(
