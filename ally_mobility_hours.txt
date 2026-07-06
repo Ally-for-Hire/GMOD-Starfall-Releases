@@ -4,7 +4,34 @@
 --@include allylib/general_algorithms.txt
 --@server
 
---- Version 0.23.0
+--- Version 0.23.2
+-- v0.23.2: speed-compensated counter-steer (fixes "max speed severely capped"). With
+-- real brake authority restored by 0.23.1, the always-on flat corrector was firing
+-- near-constantly at cruise: yaw-rate noise for the same physical wobble grows with
+-- speed, so the fixed 10 deg/s deadband is far too tight at speed, and each hit brakes
+-- AND declutches one track. The deadband now widens and the commanded brake shrinks
+-- linearly with speed (anchor BRAKE_SPEED_GATE: deadband 10 deg/s at rest, 20 at 50
+-- km/h, 30 at 100). Post-turn corrections (40+ deg/s) still fire; straight cruise no
+-- longer bleeds speed. (0.23.0 hid this entirely -- its 1/100th brakes made the
+-- corrector a no-op.)
+-- v0.23.1 fixes the three defects that made 0.23.0 undrivable:
+-- (1) ACE misdetection on ACF-3 (the "no brakes, no steering" bug): the 0.23.0 probe
+-- treated acfPropArmor/acfHeat as ACE-only, but ACF-3's own Starfall lib ALSO defines
+-- acfPropArmor -- so an ACF-3 install read as ACE and every brake in the chip ran at
+-- BRAKE_STRENGTH_ACE = 1 (1/100th strength on ACF-3's spin-removal scale). Detection
+-- now requires an ACE-only method (aceSetArmorProperties / acfHeat) AND the absence
+-- of an ACF-3-only marker (acfIsTurret), so it discriminates in both directions.
+-- (2) Counter-steer braked the WRONG side (masked in 0.23.0 by the 1% brakes): with
+-- forward drive, braking a track yaws the hull TOWARD that side, and Source +yaw is
+-- LEFT (CCW), so damping a positive yaw needs the RIGHT track -- yawWhileDriving > 0
+-- selects right, not < 0. The long-working v0.17-era config encoded exactly this
+-- mapping (its INVERT_COUNTERSTEER=true default flipped the raw formula); the flip
+-- was silently lost when v0.18.3 changed that knob's default. The closed-loop
+-- mobility sim cannot catch this class of bug: its controller port and vehicle model
+-- share one yaw convention, so an absolute sign error looks self-consistent.
+-- (3) COUNTERSTEER_GAIN is calibrated in ACF-3 percent-points; on ACE's 0..1 torque
+-- scale it saturated to full brake half a degree past the deadband (bang-bang). The
+-- gain now scales by MAX_BRAKE_POWER/100 so authority is proportional on both mods.
 -- Weld-latch braking (0.23.0): the chip now welds each drive wheel to the Base on a
 -- no-input near-stop (speed < WELD_STOP_SPEED) and removes the welds the instant there
 -- is driver input, BEFORE any throttle applies -- exactly like the ACF all-in-one
@@ -198,15 +225,18 @@ MAX_DRIVETRAIN_DEPTH  = 16
 SIDE_DETECT_EPSILON   = 1 -- GU; side split must be clearer than this to trust it
 INLINE_TRANSFERS             = true   -- transfers expose one "Gear" field (stock ACF)
 
--- ACE vs ACF-3 detection (for the dynamic-brake scale above). ACE's Starfall lib
--- registers entity methods ACF-3 does not have (acfPropArmor / acfHeat); entity
--- methods live on a shared methods table, so probing them on chip() works without any
--- ACF entity present. (acfCurVersion is E2-only in ACE -- not usable from Starfall.)
--- pcall'd so a future SF that throws on unknown-method indexing can't kill startup;
--- false on a no-ACF server, where the chip just stays fail-closed anyway.
+-- ACE vs ACF-3 detection (for the dynamic-brake scale above). Entity methods live on
+-- a shared methods table, so probing them on chip() works without any ACF entity
+-- present. (acfCurVersion is E2-only in ACE -- not usable from Starfall.) The probe
+-- must discriminate in BOTH directions: ACF-3's own Starfall lib also defines
+-- acfPropArmor, so a one-sided "has an ACE-ish method" check reads ACF-3 as ACE and
+-- ships 1/100th brakes (the v0.23.0 bug). ACE-only here: aceSetArmorProperties /
+-- acfHeat; ACF-3-only marker: acfIsTurret (turrets are core ACF-3; ACE has no SF
+-- turret API). pcall'd so a future SF that throws on unknown-method indexing can't
+-- kill startup; false on a no-ACF server, where the chip stays fail-closed anyway.
 local aceOk, aceFound = pcall(function()
     local c = chip()
-    return c.acfPropArmor ~= nil or c.acfHeat ~= nil
+    return (c.aceSetArmorProperties ~= nil or c.acfHeat ~= nil) and c.acfIsTurret == nil
 end)
 IS_ACE = aceOk and aceFound == true
 MAX_BRAKE_POWER = IS_ACE and BRAKE_STRENGTH_ACE or BRAKE_STRENGTH_ACF
@@ -218,6 +248,11 @@ MAX_BRAKE_POWER = IS_ACE and BRAKE_STRENGTH_ACE or BRAKE_STRENGTH_ACF
 ----------------------------------------------------------------------
 local function csAlpha(tau) return THINK_DT / (tau + THINK_DT) end
 local CS_YAW_ALPHA = csAlpha(COUNTERSTEER_YAW_TAU)
+-- COUNTERSTEER_GAIN is calibrated in ACF-3 percent-points (brake % per deg/s over the
+-- deadband). ACE's whole brake scale is 0..BRAKE_STRENGTH_ACE (~1), so the commanded
+-- correction must shrink with it -- otherwise the corrector saturates to full brake
+-- half a degree past the deadband and turns bang-bang on ACE installs.
+local CS_BRAKE_SCALE = MAX_BRAKE_POWER / 100
 
 ----------------------------------------------------------------------
 -- Mutable state
@@ -1061,7 +1096,7 @@ end
 -- yaw rate exceeds COUNTERSTEER_THRESHOLD, on the SAME side convention as A/D steering.
 -- A real deadband + a side commitment that only changes through the deadband kill the
 -- old left/right chatter.
-local function applyCounterSteer(driveDir, brakePower)
+local function applyCounterSteer(driveDir, brakePower, speed)
     local yawRate = Base:getAngleVelocity().z
 
     -- 1) Light de-noise low-pass (seed on first engaged tick so it doesn't lag in from 0).
@@ -1075,15 +1110,28 @@ local function applyCounterSteer(driveDir, brakePower)
     local y  = CounterSteerYawF
     local ay = math.abs(y)
 
-    -- 2) Real deadband: inside X, apply NO brake and DROP the side commitment. The hull
-    -- coasts, so it can settle within +/-X without a single left/right alternation.
-    if ay <= COUNTERSTEER_THRESHOLD then
+    -- Speed compensation (v0.23.2): yaw-rate noise for the same physical wobble AND the
+    -- yaw produced per unit of track brake both grow roughly linearly with speed, so the
+    -- fixed deadband + gain that feel right at low speed fire near-constantly at cruise --
+    -- and each hit brakes AND declutches one track, which severely capped the top speed
+    -- once v0.23.1 restored real brake authority (v0.23.0's 1/100th brakes had masked it).
+    -- Widen the deadband and shrink the commanded brake together with speed, anchored on
+    -- BRAKE_SPEED_GATE (the same anchor SCALE_BRAKES uses): deadband 10 -> 20 deg/s at 50
+    -- km/h -> 30 at 100. A real post-turn correction (40+ deg/s) still fires.
+    local speedFactor = 1 + speed / BRAKE_SPEED_GATE
+    local threshold = COUNTERSTEER_THRESHOLD * speedFactor
+
+    -- 2) Real deadband: inside it, apply NO brake and DROP the side commitment. The hull
+    -- coasts, so it can settle without a single left/right alternation.
+    if ay <= threshold then
         CounterSteerSide = 0
         return
     end
 
-    -- 3) Flat proportional brake above X (no prediction, no floor, no window).
-    local correctionBrake = clampValue((ay - COUNTERSTEER_THRESHOLD) * COUNTERSTEER_GAIN, 0, brakePower)
+    -- 3) Flat proportional brake above the deadband (no prediction, no floor, no window).
+    -- CS_BRAKE_SCALE keeps the gain proportional on ACE's 0..1 brake scale.
+    local correctionBrake = clampValue(
+        (ay - threshold) * COUNTERSTEER_GAIN * CS_BRAKE_SCALE / speedFactor, 0, brakePower)
 
     -- 4) Side tied to the A/D steering convention (NOT a separate invert), so if A/D
     -- steers correctly on a rig, counter-steer corrects correctly by construction.
@@ -1091,7 +1139,12 @@ local function applyCounterSteer(driveDir, brakePower)
     -- applyBrakeSteer uses.
     local yawWhileDriving = y * driveDir
     if AutoSteerInvert ~= INVERT_STEERING then yawWhileDriving = -yawWhileDriving end
-    local wantSide = (yawWhileDriving < 0) and 1 or -1   -- +1 = right track, -1 = left (addTurnBrake turnDir)
+    -- Sign (v0.23.1 fix): with forward drive, braking a track yaws the hull TOWARD
+    -- that side, and Source +yaw is LEFT (CCW) -- so damping a POSITIVE yaw needs the
+    -- RIGHT track: yawWhileDriving > 0 -> +1. (The long-working v0.17-era config
+    -- encoded this same mapping via its INVERT_COUNTERSTEER=true default; v0.23.0
+    -- shipped the raw < 0 form and braked the wrong side on every A/D-correct rig.)
+    local wantSide = (yawWhileDriving > 0) and 1 or -1   -- +1 = right track, -1 = left (addTurnBrake turnDir)
 
     -- 5) Anti-alternation: one braked side per yaw-SIGN excursion. wantSide only changes
     -- when the filtered yaw sign flips, so within one excursion the side cannot ping-pong;
@@ -1202,9 +1255,9 @@ local function mainLogic()
     end
 
     -- 9) Straight-line yaw correction (tracked, driving, no A/D steer). Always-on flat
-    -- corrector; see applyCounterSteer.
+    -- corrector, speed-compensated; see applyCounterSteer.
     if not HAS_WHEELS and hasDrive and not hasSteer then
-        applyCounterSteer(driveDir, brakePower)
+        applyCounterSteer(driveDir, brakePower, speed)
     else
         resetCounterSteer()
     end
