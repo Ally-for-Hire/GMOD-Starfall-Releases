@@ -60,8 +60,12 @@ PBNC.* REFERENCE  (Vec=Vector Ent=entity Ply=player fn=function #=number str=str
    PBNC.updateMission(id,pos,name) -> bool            rewrite own mission
    PBNC.cancelMission(id) -> bool                     remove own mission
  missions - claimant / service:
-   PBNC.claim(id) -> bool         claim open artillery (dispatches PBNC_CLAIM to requester)
+   PBNC.claim(id,bid?) -> bool    claim open artillery (dispatches PBNC_CLAIM to requester);
+                                  bid = arbitration priority, LOWER wins, no bid = ranked last
    PBNC.claimByPos(pos,tol) -> bool   claim nearest open artillery within tol (default 256gu)
+   PBNC.respondRequest(id) -> bool   .-accept fan-out: ask every chip owned by the accepting
+                                  player to evaluate + claim mission id (best bid wins)
+   PBNC.takeRespondOrder() -> {id}|nil   one-shot consume of the pending fan-out order (host tick)
    PBNC.onAwarded(fn(order)) -> unsub   order = {id,pos,rounds,name,net,kind,expireAt}
    PBNC.current() -> order|nil    lowest-id awarded mission being serviced (nil = idle)
    PBNC.currentAll() -> array     every awarded order (usually <=1)
@@ -101,9 +105,11 @@ FROZEN CONSTANTS (mirrored on PBNC.*; single source - do not re-hardcode, do not
 DO NOT CHANGE (interop contract - unmodified wire-era chips must interop):
   GTABLE prefix "PBNC"; keys net: / member: / marker: / mission: / __seq; record fields
   id/net/oc/kind/pos/rounds/name/status="open"/claimedBy=""/time/expireAt (oc is the owner CHIP
-  entity, NOT owner/ownerNode); remotes PBNC_CHAT(net,text), PBNC_CLAIM(id,name)->requester,
-  PBNC_AWARD(id,pos,rounds,name,net)->winner; ARB_WINDOW earliest-wins-random arbitration run
-  only on the mission owner. Full per-function reference: wiki/scripts/pbnc.md.
+  entity, NOT owner/ownerNode); remotes PBNC_CHAT(net,text), PBNC_CLAIM(id,name,bid?)->requester
+  (bid ADDITIVE 2026-07-10: old claimants send none = ranked last, old requesters ignore it),
+  PBNC_AWARD(id,pos,rounds,name,net)->winner, PBNC_RESPOND(net,id,acceptor)->all (additive;
+  unknown to old chips = ignored); arbitration on the mission owner: lowest bid wins, ties fall
+  back to the original ARB_WINDOW earliest-wins-random. Full reference: wiki/scripts/pbnc.md.
 
 REALM: this file is shared-realm (owns holograms/HUD, so it is never client-stubbed; the API layer is
   server-only and self-guards with `if SERVER`). Detection: the PBNC_LIBRARY flag is primary; a
@@ -141,6 +147,8 @@ local ARB_WINDOW      = 0.05  -- artillery claim arbitration window
 local SERVICE_WINDOW  = 15    -- how long a won artillery mission stays on the winner's wire
 local TICK            = 0.2   -- server resolve/rebuild tick
 local POS_REQUEST_TOL = 256   -- GU: how close a claim-by-position must be to a mission
+local RESPOND_ORDER_TTL = 2   -- how long a fanned-out .-accept respond order stays valid on each asset
+local RESPOND_TIMEOUT   = 1.5 -- .-accept: seconds before "no asset responded" is reported back
 
 -- StarfallEx has NO general chat library; print() delivers to the chip OWNER's chat
 -- (instance.player), burst-limited. So PBNC chat appears in the owner's chat.
@@ -207,9 +215,10 @@ local manualNet = false
 local memberKey = "member:" .. chip():entIndex()
 local lastMember, lastMemberPos = 0, nil
 local lastPrune = -PRUNE_INTERVAL
-local pendingClaims = {}                 -- [missionId] = { list = { {chip=,name=,time=} }, scheduled = bool }
+local pendingClaims = {}                 -- [missionId] = { list = { {chip=,name=,time=,bid=} }, scheduled = bool }
 local awarded       = {}                 -- [missionId] = { pos=,rounds=,name=,net=,expire= } (winner-local)
 local svcId, svcArmed, lastReported = 0, false, 0
+local respondOrder  = nil                -- pending .-accept fan-out order for this chip's host {id=, expire=}
 
 -- ----- session config (defaults are the headless library defaults; PBNC.init applies opts) -----
 local sessionOwner, sessionName, posProvider = nil, nil, nil
@@ -431,13 +440,26 @@ local function finalizeClaim(missionId)
     local rec = gt:get("mission:" .. missionId)
     if not rec or rec.oc ~= chip() or rec.kind ~= "artillery" or rec.status ~= "open" then return end
 
-    -- winner: earliest claim; uniform-random among those that arrived within 1e-3s of the earliest
-    local minT = nil
+    -- winner: LOWEST bid first (fire-service bids = occupied-vehicle penalty + shell TTA, so an
+    -- unoccupied asset with the soonest time-on-target wins). Claims without a bid (wire-era /
+    -- older chips) rank last. Bid ties fall back to the original earliest-wins-random rule.
+    local minBid = nil
     for _, c in ipairs(pc.list) do
+        local bid = c.bid or math.huge
+        if minBid == nil or bid < minBid then minBid = bid end
+    end
+    local bidders = {}
+    for _, c in ipairs(pc.list) do
+        -- NB: written as `bid <= minBid + eps` (not `bid - minBid <= eps`) so the all-legacy case
+        -- (every bid = math.huge) doesn't produce inf - inf = NaN and drop every claimant.
+        if (c.bid or math.huge) <= minBid + 1e-6 then bidders[#bidders + 1] = c end
+    end
+    local minT = nil
+    for _, c in ipairs(bidders) do
         if minT == nil or c.time < minT then minT = c.time end
     end
     local cands = {}
-    for _, c in ipairs(pc.list) do
+    for _, c in ipairs(bidders) do
         if c.time - minT <= 1e-3 then cands[#cands + 1] = c end
     end
     if #cands == 0 then return end
@@ -449,7 +471,7 @@ local function finalizeClaim(missionId)
     safeRunRemote(winner.chip, "PBNC_AWARD", missionId, rec.pos, rec.rounds, rec.name, rec.net)
 end
 
-local function handleClaim(claimantChip, missionId, claimantName)
+local function handleClaim(claimantChip, missionId, claimantName, claimantBid)
     if not optArbitrate then return end
     local rec = gt:get("mission:" .. missionId)
     if not rec or rec.oc ~= chip() or rec.kind ~= "artillery" or rec.status ~= "open" then return end
@@ -459,11 +481,24 @@ local function handleClaim(claimantChip, missionId, claimantName)
         pc = { list = {}, scheduled = false }
         pendingClaims[missionId] = pc
     end
-    pc.list[#pc.list + 1] = { chip = claimantChip, name = tostring(claimantName or "Unknown"), time = timer.curtime() }
+    pc.list[#pc.list + 1] = { chip = claimantChip, name = tostring(claimantName or "Unknown"),
+        time = timer.curtime(), bid = tonumber(claimantBid) }
     if not pc.scheduled then
         pc.scheduled = true
         timer.simple(ARB_WINDOW, function() finalizeClaim(missionId) end)
     end
+end
+
+-- .-accept fan-out: latch a respond order on every chip owned by the accepting player. The order is
+-- consumed by that chip's host (gun controller) via PBNC.takeRespondOrder() on its next tick; hosts
+-- that opt in (AcceptsMissions) evaluate + claim with a priority bid. senderOwner is unused -- the
+-- ACCEPTOR rides the payload because a shell's operator (seat driver) can differ from its owner.
+local function handleRespond(netName, missionId, acceptor)
+    if curNet == "" or netName ~= curNet then return end
+    if not isValid(acceptor) or acceptor ~= sessionOwner then return end
+    missionId = tonumber(missionId)
+    if not missionId then return end
+    respondOrder = { id = missionId, expire = timer.curtime() + RESPOND_ORDER_TTL }
 end
 
 local function handleAward(id, pos, rounds, name, netName)
@@ -476,15 +511,16 @@ local function handleAward(id, pos, rounds, name, netName)
         net = order.net, kind = "artillery", expireAt = order.expire })
 end
 
--- responder claims an open artillery mission by id
-local function attemptClaim(id)
+-- responder claims an open artillery mission by id; bid (optional) = arbitration priority, lower
+-- wins (fire-service bids: occupied-vehicle penalty + shell TTA). No bid = ranked last.
+local function attemptClaim(id, bid)
     id = tonumber(id)
     if not id or id <= 0 then return false end
     if not gt or not gt:isReady() or curNet == "" then return false end
     local rec = gt:get("mission:" .. id)
     if not rec or rec.kind ~= "artillery" or rec.status ~= "open" or rec.net ~= curNet then return false end
     if not isValid(rec.oc) then return false end
-    safeRunRemote(rec.oc, "PBNC_CLAIM", id, displayName())
+    safeRunRemote(rec.oc, "PBNC_CLAIM", id, displayName(), tonumber(bid))
     return true
 end
 
@@ -525,9 +561,11 @@ local function remoteBody(sender, owner_, msg, a, b, c, d, e)
             for _, fn in pairs(chatListeners) do pcall(fn, a, b) end
         end
     elseif msg == "PBNC_CLAIM" then
-        handleClaim(sender, a, b)
+        handleClaim(sender, a, b, c)
     elseif msg == "PBNC_AWARD" then
         handleAward(a, b, c, d, e)
+    elseif msg == "PBNC_RESPOND" then
+        handleRespond(a, b, c)
     end
 end
 
@@ -685,7 +723,28 @@ function PBNC.cancelMission(id)
 end
 
 -- claimant / service side
-function PBNC.claim(id) return attemptClaim(id) end
+function PBNC.claim(id, bid) return attemptClaim(id, bid) end
+
+-- .-accept fan-out ("respond order"): ask every chip owned by the accepting player on this net to
+-- evaluate + claim mission `id`; the lowest bid wins the normal arbitration. Returns false when the
+-- id is not an open artillery mission on this net.
+function PBNC.respondRequest(id)
+    id = tonumber(id)
+    if not id or id <= 0 then return false end
+    if not gt or not gt:isReady() or curNet == "" then return false end
+    local rec = gt:get("mission:" .. id)
+    if type(rec) ~= "table" or rec.kind ~= "artillery" or rec.status ~= "open" or rec.net ~= curNet then return false end
+    safeRunRemote(nil, "PBNC_RESPOND", curNet, id, sessionOwner)
+    return true
+end
+
+-- one-shot consume of the pending respond order for this chip's host (nil = none / expired)
+function PBNC.takeRespondOrder()
+    local order = respondOrder
+    respondOrder = nil
+    if order and order.expire > timer.curtime() then return order end
+    return nil
+end
 
 function PBNC.claimByPos(pos, tol)
     if not pos or pos:getLength() == 0 then return false end
@@ -1020,7 +1079,7 @@ local HELP = {
     "[PBNC]: .-mission_list/ml  -- list active missions + artillery requests",
     "[PBNC]: .-artillery/arty [rounds] [name]  -- request artillery (claimable)",
     "[PBNC]: .-mission/ord/op/operation/o [name]  -- request ordinance (timed 30s broadcast)",
-    "[PBNC]: .-accept/acc/ac [id]  -- fulfil an artillery mission by id",
+    "[PBNC]: .-accept/acc/ac [id]  -- order your assets to fulfil an artillery mission by id",
     "[PBNC]: .-update_mission/u [id] [message]  -- move/retitle your mission",
     "[PBNC]: .-cancel/c [id]  -- cancel your mission",
     "[PBNC]: .-net_info/net  -- show network name + password",
@@ -1206,8 +1265,21 @@ local function processCommand(text)
     elseif canon == "arty"   then cmdArty(rest)
     elseif canon == "ord"    then cmdOrd(rest)
     elseif canon == "accept" then
-        if PBNC.claim(rest) then
-            tellOperator("[PBNC]: Attempting to fulfil mission ID " .. trim(rest) .. ".")
+        -- Manual accept = fan-out: every asset the operator owns (gun controllers with
+        -- AcceptsMissions wired) evaluates + claims with a priority bid (unoccupied first, soonest
+        -- TTA). If nothing claims within RESPOND_TIMEOUT the operator is told and the order is put
+        -- back out to the net. Wire-era direct self-claim remains available via the ResponseID input.
+        local id = tonumber(trim(rest))
+        if PBNC.respondRequest(id) then
+            tellOperator("[PBNC]: Ordering your assets to respond to mission ID " .. id .. ".")
+            timer.simple(RESPOND_TIMEOUT, function()
+                local rec = gt and gt:get("mission:" .. id)
+                if type(rec) == "table" and rec.status == "open" then
+                    tellOperator("[PBNC]: No available asset could respond to mission ID " .. id .. ".")
+                    broadcast(rec.net, "[PBNC] " .. displayName() .. ": Mission ID " .. id ..
+                        " (" .. tostring(rec.name) .. ") is still open - no battery available.")
+                end
+            end)
         else
             tellOperator("[PBNC]: No open artillery mission ID " .. trim(rest) .. " on your net.")
         end

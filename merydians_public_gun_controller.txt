@@ -20,66 +20,49 @@ PBNC_LIBRARY = true
 require("pbnc_network_controller.txt")
 PBNC.init({ silent = true, announce = true, beacon = false })
 
--- PBNC auto-service is now via the imported PBNC API (this chip joins the net itself) - NO mission
--- wires: PBNCFS_Service consumes PBNC.listOpen()/PBNC.current(), we PBNC.claim() the chosen mission
--- and PBNC.reportRounds() the rounds left; Fire still drives the ACF gun's fire input.
--- FORCE_AUTO (top of file) is authoritative: nil = auto-detect, 0 = manned aim-assist (player fires),
--- 1 = constant-fire drone. Auto-detect: NO manned surface wired (Active/Lock/HitPos) => auto-fire;
--- any manned wiring keeps it aim-assist. See the wiring check in main().
-updateInputs("Lock:NORMAL Active:NORMAL Gun:ENTITY Base:ENTITY HitPos:VECTOR LoadPitch:NORMAL")
-unnetworkInputs(true)
-updateOutputs("TurretActive:NORMAL HAimPos:VECTOR VAimPos:VECTOR TTA:NORMAL FinalPos:VECTOR FinalLocal:VECTOR Fire:NORMAL")
+------------------------------------------------------------
+-- Constants
+------------------------------------------------------------
 
 timer_curtime = timer.curtime
 ZERO_VEC = Vector()
 
 ACTIVE_INTERVAL = 0.05
-IDLE_INTERVAL = 0.5
 LOCK_CLICK_DEBOUNCE = 0.15
-WIRING_CHECK_INTERVAL = 0.5
 
--- Authoritative auto-service selector (edit here). nil = auto-detect from wiring, 0 = manned aim-assist
--- (player fires), 1 = constant-fire drone battery. Auto-detect: no manned surface wired => auto.
+-- Any of these wired = a manned aim-assist setup; none wired = unmanned drone battery (auto-fire).
+MANNED_SURFACES = {"Active", "Lock", "HitPos"}
+
+-- Authoritative auto-service selector (edit here): nil = auto-detect from wiring, 0 = manned
+-- aim-assist (player fires), 1 = constant-fire drone battery. Auto-detect: NO manned control surface
+-- wired (MANNED_SURFACES above) => auto-fire; any manned wiring keeps it aim-assist. Detection is
+-- trigger-driven: wiring a port fires its input event, which recomputes the mode (no polling).
 FORCE_AUTO = nil
+
+------------------------------------------------------------
+-- Top-level state
+------------------------------------------------------------
 
 LastGun = nil
 Locked = false
 LastLock = false
 LastLockClick = -1
-NextWiringCheck = 0
 LoadPitchWired = false
--- Auto-service mode (refreshed with the wiring check). FORCE_AUTO overrides it when set; otherwise
--- AutoDefault holds the wiring-inferred default (auto-fire when no manned surface is wired).
+-- Auto-service mode: FORCE_AUTO overrides when set; otherwise the wiring-inferred default, recomputed
+-- by the manned-surface input triggers (see the trigger section).
 AutoDefault = 0
--- Last written outputs, so we only push a wire write when the value actually changes.
-LastOutTA, LastOutAim, LastOutTTA, LastOutFinalPos, LastOutFinalLocal = nil, nil, nil, nil, nil
-LastOutFire = nil
+-- PBNC open-mission cache, refreshed only when the net table actually changed (PBNC.onChange trigger)
+-- AND a claim path needs it -- no TTL polling.
+MissionsDirty = true
+CachedMissions = {}
 
--- Input-event-driven cache: store every input in the `input` hook (fires only on change) and read the
--- cache in the tick instead of reading wire ports every 0.05s. Each wire read wraps its value
--- (vectors/entities aren't free), so polling them per tick is the dominant idle cost.
-local Inp = {}
+-- Constant empty mission list for the modes that never read missions (aim-assist, or actively
+-- servicing). PBNCFS_Service only reads it (never mutates), so sharing one table is safe.
+local NO_MISSIONS = {}
 
-local function liveInput(name, fallback)
-    local value = Inp[name]
-    if value ~= nil then return value end
-    return fallback
-end
-
-hook.add("input", "SF_MPGC_Input", function(name, value)
-    Inp[name] = value
-
-    if name == "Lock" then
-        local lock = (value or 0) ~= 0
-        local now = timer_curtime()
-        if lock and not LastLock and now - LastLockClick >= LOCK_CLICK_DEBOUNCE then
-            Locked = not Locked
-            LastLockClick = now
-        end
-        LastLock = lock
-    end
-    if name == "Gun" then LastGun = nil end
-end)
+------------------------------------------------------------
+-- Main tick (20 Hz)
+------------------------------------------------------------
 
 local function loadPitchAim(aimPos, gun, base, loadPitch)
     if loadPitch == nil then return aimPos end
@@ -89,40 +72,43 @@ local function loadPitchAim(aimPos, gun, base, loadPitch)
     return origin + Angle(base:getAngles().p - loadPitch, yaw, 0):getForward() * 10000
 end
 
+-- All inputs are the wire helper's trigger-cached direct globals (Active, Gun, HitPos, ...): the
+-- helper updates them from the input event, so nothing here reads wire.ports or polls isWired.
+-- wiredEntity() normalizes the helper's chip() ENTITY default to nil for unwired Gun/Base.
 local function main()
     local now = timer_curtime()
-    if now >= NextWiringCheck then
-        local ws = wire.self()
-        LoadPitchWired = ws:isWired("LoadPitch")
-        if FORCE_AUTO ~= nil then
-            AutoDefault = FORCE_AUTO
-        else
-            -- FORCE_AUTO unset: auto-fire only when this is clearly an unmanned battery -- no manned
-            -- control surface wired (Active/Lock/HitPos). Manned turrets stay aim-assist.
-            local manned = ws:isWired("Active") or ws:isWired("Lock") or ws:isWired("HitPos")
-            AutoDefault = manned and 0 or 1
-        end
-        NextWiringCheck = now + WIRING_CHECK_INTERVAL
-    end
     local auto = AutoDefault
+    local active = Active ~= 0
+    local gun = wiredEntity("Gun")
+    local base = wiredEntity("Base")
+    local hitPos = HitPos
+    local loadPitch = LoadPitchWired and LoadPitch or nil
 
-    local gun = liveInput("Gun")
-    local base = liveInput("Base")
-    local hitPos = liveInput("HitPos", ZERO_VEC)
-    local loadPitch = LoadPitchWired and liveInput("LoadPitch") or nil
-
-    if gun and gun:isValid() and gun ~= LastGun then
+    if gun and gun ~= LastGun then
         if CFBA_SetGun then CFBA_SetGun(gun) end
         LastGun = gun
     end
 
-    -- PBNC auto-service: claim/aim/fire an accepted artillery mission from the net (imported API). The
-    -- awarded mission overrides the operator's HitPos aim and forces the turret; Auto mode also fires it.
-    local missions = PBNC.listOpen()
+    -- PBNC auto-service: an awarded mission overrides the operator's HitPos aim and forces the
+    -- turret. Auto auto-fires anything reachable; AcceptsMissions answers the player's manual
+    -- .-accept fan-out (claims that mission with a priority bid, auto-fires it when won); plain
+    -- manned mode stays aim-assist. Mission records are fetched only when a claim path can use them
+    -- AND the net table actually changed (PBNC.onChange marks MissionsDirty) -- PBNC.listOpen()
+    -- walks + sorts + re-allocates the whole shared table per call, so it never runs on a quiet net.
     local current = PBNC.current()
-    local claimId, aimOv, forceTurret, wantFire, remaining =
-        PBNCFS_Service(now, gun, base, missions, current, auto)
-    if claimId ~= 0 then PBNC.claim(claimId) end
+    local order = PBNC.takeRespondOrder()
+    local acceptsMissions = AcceptsMissions ~= 0
+    local missions = NO_MISSIONS
+    if current == nil and (auto ~= 0 or order ~= nil or PBNCFS_HasPending()) then
+        if MissionsDirty then
+            CachedMissions = PBNC.listOpen()
+            MissionsDirty = false
+        end
+        missions = CachedMissions
+    end
+    local claimId, claimBid, aimOv, forceTurret, wantFire, remaining =
+        PBNCFS_Service(now, gun, base, missions, current, auto, active, acceptsMissions, order)
+    if claimId ~= 0 then PBNC.claim(claimId, claimBid) end
     if current then PBNC.reportRounds(remaining) end
 
     local target = aimOv or hitPos
@@ -130,10 +116,15 @@ local function main()
     local finalPos = target
     local tta = 0
 
-    if gun and gun:isValid() and base and base:isValid() and target:getLength() > 0 then
+    if gun and base and target:getLength() > 0 then
         local solved = false
-        if CFBA_SolveStatic then
-            local staticTarget, staticAimPos, staticTta = CFBA_SolveStatic(base, target)
+        -- A claimed mission is indirect fire: use the terrain-aware solve when the backend has it
+        -- (prefers the low arc, lobs the high arc across the map when the low arc is blocked or
+        -- falls short, tta = 0 when neither shell path is clear). Manual HitPos aiming stays plain
+        -- direct-fire.
+        local solve = (aimOv and CFBA_SolveStaticClear) or CFBA_SolveStatic
+        if solve then
+            local staticTarget, staticAimPos, staticTta = solve(base, target)
             if hasVectorValue(staticAimPos) then
                 aimPos = staticAimPos
                 tta = staticTta
@@ -149,24 +140,76 @@ local function main()
     end
 
     local finalLocal = ZERO_VEC
-    if gun and gun:isValid() and hasVectorValue(finalPos) then
+    if gun and hasVectorValue(finalPos) then
         finalLocal = gun:worldToLocal(finalPos)
     end
 
-    local fire = (wantFire and PBNCFS_Aligned(gun, aimPos)) and 1 or 0
-    -- turret slews on while servicing a mission (forceTurret) or normally when unlocked
-    local taVal = (forceTurret or not Locked) and 1 or 0
+    -- fire only with a real firing solution (tta > 0): a mission with no clear/reachable arc solves
+    -- to tta = 0, so the battery never puts a shell into a wall.
+    local fire = (wantFire and tta > 0 and PBNCFS_Aligned(gun, aimPos)) and 1 or 0
 
-    if taVal ~= LastOutTA then Outputs.TurretActive:update(taVal) LastOutTA = taVal end
-    if aimPos ~= LastOutAim then
-        Outputs.HAimPos:update(aimPos)
-        Outputs.VAimPos:update(aimPos)
-        LastOutAim = aimPos
-    end
-    if tta ~= LastOutTTA then Outputs.TTA:update(tta) LastOutTTA = tta end
-    if finalPos ~= LastOutFinalPos then Outputs.FinalPos:update(finalPos) LastOutFinalPos = finalPos end
-    if finalLocal ~= LastOutFinalLocal then Outputs.FinalLocal:update(finalLocal) LastOutFinalLocal = finalLocal end
-    if fire ~= LastOutFire then Outputs.Fire:update(fire) LastOutFire = fire end
+    -- Outputs are the helper's direct globals; unchanged writes are deduped inside the helper.
+    TurretActive = (forceTurret or not Locked) and 1 or 0
+    HAimPos = aimPos
+    VAimPos = aimPos
+    TTA = tta
+    FinalPos = finalPos
+    FinalLocal = finalLocal
+    Fire = fire
 end
 
 timer.create("SF_MPGC", ACTIVE_INTERVAL, 0, main)
+
+------------------------------------------------------------
+-- Input / net triggers (the helpers fire these; nothing is polled)
+------------------------------------------------------------
+
+local function onLock(value)
+    local lock = (value or 0) ~= 0
+    local now = timer_curtime()
+    if lock and not LastLock and now - LastLockClick >= LOCK_CLICK_DEBOUNCE then
+        Locked = not Locked
+        LastLockClick = now
+    end
+    LastLock = lock
+end
+
+local function onGunChanged()
+    LastGun = nil
+end
+
+-- Wiring-driven auto-detect: wiring/unwiring a port fires its input event, and the helper caches
+-- per-port wiredness from that same event -- so the mode recomputes exactly when wiring changes.
+local function refreshAutoMode()
+    if FORCE_AUTO ~= nil then AutoDefault = FORCE_AUTO return end
+    local manned = false
+    for i = 1, #MANNED_SURFACES do
+        if Inputs[MANNED_SURFACES[i]]:isValid() then manned = true break end
+    end
+    AutoDefault = manned and 0 or 1
+end
+
+local function refreshLoadPitch()
+    LoadPitchWired = Inputs.LoadPitch:isValid()
+end
+
+inputClk("Lock", onLock)
+inputClk("Gun", onGunChanged)
+inputClk("LoadPitch", refreshLoadPitch)
+for _, name in ipairs(MANNED_SURFACES) do inputClk(name, refreshAutoMode) end
+PBNC.onChange(function() MissionsDirty = true end)
+
+------------------------------------------------------------
+-- AUTOWIREBELOW -- nothing but port boilerplate past this marker
+------------------------------------------------------------
+
+-- Wire I/O through simple_wire_helper: trigger-cached direct-global inputs (no per-tick wire.ports
+-- reads), deduped direct-global outputs, and trigger-cached wiredness. unnetworkInputs(true): a
+-- --@server chip feeding a server-side turret needs no replicated I/O. No PBNC mission wires
+-- either: the chip joins the net itself via the imported PBNC API; Fire still drives the ACF gun's
+-- fire input.
+updateInputs("Lock:NORMAL Active:NORMAL Gun:ENTITY Base:ENTITY HitPos:VECTOR LoadPitch:NORMAL AcceptsMissions:NORMAL")
+updateOutputs("TurretActive:NORMAL HAimPos:VECTOR VAimPos:VECTOR TTA:NORMAL FinalPos:VECTOR FinalLocal:VECTOR Fire:NORMAL")
+unnetworkInputs(true)
+refreshAutoMode()
+refreshLoadPitch()

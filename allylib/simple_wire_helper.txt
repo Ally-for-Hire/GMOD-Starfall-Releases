@@ -277,6 +277,17 @@ function getDirectValue(name, fallback)
     return fallback
 end
 
+-- Entity input, normalized: ENTITY ports direct-default to chip() (friendly standalone default),
+-- which ACF entity methods reject or even SF.Throw on. Returns the port's entity only when it is a
+-- valid entity other than the chip itself; unwired/cleared/dead reads as nil. Trigger-cached like
+-- every other input read (no isWired poll).
+local CHIP_ENT = chip()
+function wiredEntity(name)
+    local ent = InputValues[name]
+    if ent == nil or ent == CHIP_ENT or not isUsableEntity(ent) then return nil end
+    return ent
+end
+
 function changedClk(name, fn)
     if type(name) ~= "string" or type(fn) ~= "function" then return nil end
     local kind = DirectKinds[name]

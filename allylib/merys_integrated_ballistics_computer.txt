@@ -8,6 +8,10 @@ Function index:
 - `CFBA_SetGun(value)`: sets the active gun entity used by the computer.
 - `CFBA_SetDebug(on)`: enables or disables debug logging.
 - `CFBA_SolveStatic(base, targetPos)`: solves a static firing solution and returns predicted target, aim point, and time to arrive.
+- `CFBA_SolveStaticHigh(base, targetPos)`: solves the HIGH (lob) arc for artillery-style indirect fire.
+- `CFBA_SolveStaticClear(base, targetPos)`: terrain-aware mission solve - prefers the low arc, lobs the
+  high arc when the low arc is blocked/short, returns tta=0 when neither shell path is clear.
+- `CFBA_CanHit(base, targetPos)`: reachability for PBNC auto-accept; second return = human reason when false.
 - `ballisticTime(distance)`: interpolates travel time for a ballistic distance.
 - `ballisticDistance(time)`: interpolates traveled distance for a flight time.
 - `ballisticDropScale(time)`: returns vertical drop scale for a given time of flight.
@@ -27,20 +31,20 @@ local GZ = -G[3]
 local TIME_STEP = 0.03
 local VALIDGUN = false
 
--- Dataset build throttle: one simulateImpact is a full atomic trajectory, so 6/tick was a huge build
--- spike. 1/tick + a tighter budget keeps the transient build well under control after a gun change.
-local QUOTA_RATIO_MAX = 0.5
--- Chunked trajectory integration: one flight is integrated across many generation ticks, at most
--- MAX_ITERS_PER_TICK steps/tick, so the build never spikes to a full trajectory. STEP_INTERVAL 50 Hz
--- keeps total build time reasonable. MAX_ITERS_PER_TICK is the dial (lower = lower peak, slower build).
-local STEP_INTERVAL = 0.02
-local MAX_ITERS_PER_TICK = 12
+-- Max-CPU build (ported from the lead computer 1.0.29): per-tick work is bounded by the chip's OWN
+-- quota, not a fixed iteration count -- integrate until QUOTA_RATIO_MAX of THIS tick's quota is spent
+-- (re-checked every ADVANCE_CHUNK steps), then resume on the very next tick (STEP_INTERVAL = 0). The
+-- 89-degree high-arc sweep below needs this: at the old fixed 12 iters/tick it would take minutes.
+-- The build is transient (a few seconds); back QUOTA_RATIO_MAX off if a server ever errors on quota.
+local QUOTA_RATIO_MAX = 0.85
+local STEP_INTERVAL = 0
+local ADVANCE_CHUNK = 4       -- integration steps between quota re-checks
+local TICK_ITER_BACKSTOP = 4096 -- hard per-tick iter cap if getQuotaMax() reads 0 (isOverBudget off)
 local MAX_STEPS_PER_TICK = 1
 local MAX_DISTANCE_GU = 50000
 local MAX_DATASET_POINTS = 384
 local MIN_DISTANCE_STEP = 0.5
 local LOW_ARC_EPS = 2
-local LOW_ARC_DESCENTS = 3
 
 local EPS_MV_ABS = 0.01
 local EPS_MV_REL = 1e-6
@@ -56,12 +60,11 @@ local muzzleAttachmentIndex = 0  -- cached "muzzle" attachment index, set on gun
 local ammoType = ""
 
 local DATASET = {}
+-- Descending (high-arc) impact samples for artillery lobs; distance -> (time, angle) with the
+-- STEEPEST angle kept per distance so "high" always means the true lob.
+local HIGH_DATASET = {}
 local COEFFS = nil
 
-local SHOOTER_SAMPLE_ENTITY = nil
-local SHOOTER_SAMPLE_VEL = Vector()
-local SHOOTER_SAMPLE_ACCEL = Vector()
-local SHOOTER_SAMPLE_TIME = 0
 local ZERO_VEC = Vector()
 local UPDATE_TOKEN = 0
 
@@ -70,9 +73,12 @@ local GEN_STEP_DEFAULT = 0.01
 local GEN_STEP_GROWTH = 1.5
 local GEN_STEP_MAX = 0.25
 local GEN_STEP = GEN_STEP_DEFAULT
--- Max-range angle is always <= 45 deg under gravity + drag, so sweeping above this can never add
--- range. Hard backstop above peak; the real early-out is the skip/descent termination below.
-local MAX_GEN_ANGLE = 60
+-- Direct fire uses the low-arc table. Artillery also keeps the descending high-arc samples, so the
+-- sweep continues up near vertical instead of stopping shortly past max range (was 60).
+local MAX_GEN_ANGLE = 89
+-- Turret elevation ceiling for the high arc, measured in the base's CURRENT frame (hull tilt counts).
+-- A lob needing more elevation than the actuator can slew to would fall short - reject as unreachable.
+local MAX_TURRET_ELEVATION = 89
 local GEN_MAX_DISTANCE = 0
 local GEN_DONE = false
 local GEN_BUILDING = false
@@ -85,10 +91,27 @@ local SIM_ACTIVE = false
 
 local D_MIN = 0
 local D_MAX = 0
+local HIGH_D_MIN = 0
+local HIGH_D_MAX = 0
 
-local MAX_TIME = 6
+-- 30 (was 6) so cross-map high-arc lobs fit in the table; the quota-gated build absorbs the extra sweep.
+local MAX_TIME = 30
 local INTERCEPT_TIME_EPS = 0.005
 local GUN_UPDATE_INTERVAL = 1
+local IMPACT_HIT_RADIUS = 24
+
+-- Shot-arc terrain clearance (ported from the lead computer): walk the shell's arc and trace world
+-- brushes between samples. MASK.SOLID_BRUSHONLY sees only map geometry (walls/terrain) and ignores
+-- ALL entities, so no self-hit filter is needed. The verdict is cached per target for CLEAR_CACHE_TTL
+-- (emplacement + mission are static) so the aim path stays cheap.
+local CLEAR_MIN_STEP = 0.12    -- min seconds between obstruction traces along the arc
+local CLEAR_MAX_TRACES = 18    -- cap traces per arc so a long lob can't spike quota
+local CLEAR_TARGET_SKIP = 96   -- stop obstruction-testing within this range of the target (GU)
+local CLEAR_CACHE_TTL = 1      -- reuse a target's arc/clearance decision for this long
+local CLEAR_TARGET_EPS_SQ = 65536 -- 256^2: treat targets within 256 GU as the same for the cache
+local MASK_BRUSHONLY = MASK.SOLID_BRUSHONLY
+local trace_line = trace.line
+local ClearCache = nil         -- {target,time,pred,aim,tta,reason}
 
 local DEBUG_ENABLED = false
 
@@ -255,6 +278,35 @@ local function interpolateDistanceToAngle(distance)
     return lerp(a.angle or 0, b.angle or 0, (distance - a.distance) / span)
 end
 
+local function interpolateHighDistanceToShot(distance)
+    local count = #HIGH_DATASET
+    if count <= 0 or not distance or distance <= 0 then return 0, 0 end
+    if distance <= HIGH_DATASET[1].distance then
+        return HIGH_DATASET[1].time or 0, HIGH_DATASET[1].angle or 0
+    end
+    if distance >= HIGH_DATASET[count].distance then
+        return HIGH_DATASET[count].time or 0, HIGH_DATASET[count].angle or 0
+    end
+
+    local low = 1
+    local high = count
+    while high - low > 1 do
+        local mid = math.floor((low + high) * 0.5)
+        if HIGH_DATASET[mid].distance < distance then
+            low = mid
+        else
+            high = mid
+        end
+    end
+
+    local a = HIGH_DATASET[low]
+    local b = HIGH_DATASET[high]
+    local span = b.distance - a.distance
+    if span <= 0 then return a.time or 0, a.angle or 0 end
+    local frac = (distance - a.distance) / span
+    return lerp(a.time or 0, b.time or 0, frac), lerp(a.angle or 0, b.angle or 0, frac)
+end
+
 local function getEffectiveBallisticDistance(relPos, time)
     local x = relPos[1]
     local y = relPos[2]
@@ -273,39 +325,53 @@ local function getEffectiveBallisticDistance(relPos, time)
     return math.sqrt(effectiveSq)
 end
 
-local function resetShooterTracking()
-    SHOOTER_SAMPLE_ENTITY = nil
-    SHOOTER_SAMPLE_VEL = ZERO_VEC
-    SHOOTER_SAMPLE_ACCEL = ZERO_VEC
-    SHOOTER_SAMPLE_TIME = 0
+local function hasVecValue(v)
+    return v ~= nil and v:getLength() > 0
 end
 
-local function updateShooterTracking(shooter, now)
-    if not shooter or not shooter:isValid() then
-        resetShooterTracking()
-        return ZERO_VEC, ZERO_VEC
+local function getGunReferencePos(gun)
+    if not gun or not gun:isValid() then return nil end
+    return gun:getMassCenterW() or gun:getPos()
+end
+
+-- Inherited (base-motion) velocity, matching ACF EXACTLY: a fired round gets
+-- BulletData.Flight = Dir*MuzzleVel + GetVelocity(GetAncestor(gun)) -- the plain linear velocity of
+-- the UNPARENTED ancestor (top of the parent chain). Parented children report zero physics velocity,
+-- which is exactly why ACF (and this solver) samples the ancestor, never the gun itself. The old
+-- gun:getVelocity() sample read ZERO on parented builds, so their moving-platform aim never led.
+local function getInheritedVelocity(gun)
+    if not gun or not gun:isValid() then return ZERO_VEC end
+
+    local ancestor = gun
+    local parent = gun:getParent()
+    while isValid(parent) do
+        ancestor = parent
+        parent = ancestor:getParent()
     end
 
-    local shooterVel = shooter:getVelocity() or ZERO_VEC
-    if SHOOTER_SAMPLE_ENTITY ~= shooter or SHOOTER_SAMPLE_TIME <= 0 then
-        SHOOTER_SAMPLE_ENTITY = shooter
-        SHOOTER_SAMPLE_VEL = shooterVel
-        SHOOTER_SAMPLE_ACCEL = ZERO_VEC
-        SHOOTER_SAMPLE_TIME = now
-        return shooterVel, SHOOTER_SAMPLE_ACCEL
+    return ancestor:getVelocity() or ZERO_VEC
+end
+
+-- Drift time of the INHERITED (base) velocity over one flight. ACF drags the WHOLE flight vector, so
+-- the inherited component decays at the same rate drag slows the shell: to first order its total
+-- displacement is shooterVel * (distanceFlown / muzzleSpeed), NOT shooterVel * flightTime -- the two
+-- agree in a vacuum but diverge 10-30% at combat ranges, and compensating with the full flight time
+-- over-corrected on a moving base. The dataset already bakes drag into its distance<->time samples,
+-- so no tuning constant; before the table exists, invert the closed-form drag model instead
+-- (D(t) = ln(1 + k*v0*t)/k). Ported from the lead computer Vers 1.0.31.
+local function inheritedDriftTime(tta)
+    local muzzleSpeed = muzzleVelocity * U
+    if tta <= 0 or muzzleSpeed <= 0 then return tta end
+
+    local flown = ballisticDistance(tta)
+
+    if flown <= 0 then
+        local k = (dragCoef or 0) / 40
+        if k <= 0.000000001 then return tta end
+        flown = math.log(1 + k * muzzleSpeed * tta) / k
     end
 
-    local dt = now - SHOOTER_SAMPLE_TIME
-    if dt > 0 then
-        SHOOTER_SAMPLE_ACCEL = (shooterVel - SHOOTER_SAMPLE_VEL) / dt
-    else
-        SHOOTER_SAMPLE_ACCEL = ZERO_VEC
-    end
-
-    SHOOTER_SAMPLE_ENTITY = shooter
-    SHOOTER_SAMPLE_VEL = shooterVel
-    SHOOTER_SAMPLE_TIME = now
-    return shooterVel, SHOOTER_SAMPLE_ACCEL
+    return math.min(tta, flown / muzzleSpeed)
 end
 
 local function buildAimPos(gunPos, futureRel)
@@ -338,10 +404,12 @@ local function solveStaticIntercept(base, targetPos)
     end
 
     local gun = I.Gun
-    local gunPos = gun:getMassCenterW() or gun:getPos()
+    local gunPos = getGunReferencePos(gun)
+    if gunPos == nil then
+        return targetPos, targetPos, 0
+    end
     local relPos = targetPos - gunPos
-    local now = timer.curtime()
-    local shooterVel = updateShooterTracking(gun, now)
+    local shooterVel = getInheritedVelocity(gun)
     local horizLen = math.sqrt(relPos[1] * relPos[1] + relPos[2] * relPos[2])
     local timeToArrive = ballisticTime(horizLen) or 0
 
@@ -350,7 +418,7 @@ local function solveStaticIntercept(base, targetPos)
     end
 
     for _ = 1, 2 do
-        local futureRel = relPos - shooterVel * timeToArrive
+        local futureRel = relPos - shooterVel * inheritedDriftTime(timeToArrive)
         local effectiveDistance = getEffectiveBallisticDistance(futureRel, timeToArrive)
         local nextTimeToArrive = ballisticTime(effectiveDistance) or timeToArrive
         if math.abs(nextTimeToArrive - timeToArrive) <= INTERCEPT_TIME_EPS then
@@ -360,9 +428,214 @@ local function solveStaticIntercept(base, targetPos)
         timeToArrive = nextTimeToArrive
     end
 
-    local futureRel = relPos - shooterVel * timeToArrive
+    local futureRel = relPos - shooterVel * inheritedDriftTime(timeToArrive)
     local aimPos = buildAimPos(gunPos, futureRel)
     return targetPos, aimPos, timeToArrive
+end
+
+------------------------------------------------------------
+-- High-arc (lob) + terrain-aware mission solve, ported from the lead computer 1.0.30/1.0.31 so the
+-- public backend can also shoot across the map when the target isn't reachable with low-angle fire.
+------------------------------------------------------------
+
+local function highArcShotForDistance(distance)
+    if HIGH_D_MAX <= 0 or not distance or distance <= 0 then return 0, 0 end
+    if distance > HIGH_D_MAX then return 0, 0 end
+    if HIGH_D_MIN > 0 and distance < HIGH_D_MIN then distance = HIGH_D_MIN end
+    return interpolateHighDistanceToShot(distance)
+end
+
+local function buildAimPosAtAngle(gunPos, futureRel, angle)
+    local horizX = futureRel[1]
+    local horizY = futureRel[2]
+    local horizLen = math.sqrt(horizX * horizX + horizY * horizY)
+
+    if horizLen > 0 then
+        local aimOffsetZ = futureRel[3] + math.tan(angle) * horizLen
+        return Vector(gunPos[1] + horizX, gunPos[2] + horizY, gunPos[3] + aimOffsetZ)
+    end
+
+    if futureRel[3] >= 0 then
+        return gunPos + Vector(0, 0, 10000)
+    end
+    return gunPos + Vector(0, 0, -10000)
+end
+
+-- Can the turret physically elevate to this high-arc aim from the base's CURRENT rotation? Source
+-- pitch is +down, so elevation-up = -pitch; worldToLocalAngles folds hull pitch/roll in.
+local function highArcElevationReachable(base, gunPos, aimPos)
+    if not (base and base:isValid()) then return true end
+    local dir = aimPos - gunPos
+    if not hasVecValue(dir) then return true end
+    return -base:worldToLocalAngles(dir:getAngle()).pitch <= MAX_TURRET_ELEVATION
+end
+
+local function solveStaticHighArc(base, targetPos)
+    if not VALIDGUN or not isValid(I.Gun) then
+        return targetPos, targetPos, 0
+    end
+    if not base or not base:isValid() then
+        return targetPos, targetPos, 0
+    end
+
+    local gun = I.Gun
+    local gunPos = getGunReferencePos(gun)
+    if gunPos == nil then
+        return targetPos, targetPos, 0
+    end
+
+    local shooterVel = getInheritedVelocity(gun)
+    local futureRel = targetPos - gunPos
+    local tta, angle = highArcShotForDistance(getEffectiveBallisticDistance(futureRel, 0))
+
+    if tta <= 0 then
+        return targetPos, targetPos, 0
+    end
+
+    for _ = 1, 2 do
+        futureRel = targetPos - gunPos - shooterVel * tta
+        local effectiveDistance = getEffectiveBallisticDistance(futureRel, tta)
+        local nextTta, nextAngle = highArcShotForDistance(effectiveDistance)
+        if nextTta <= 0 then break end
+        angle = nextAngle
+        if math.abs(nextTta - tta) <= INTERCEPT_TIME_EPS then
+            tta = nextTta
+            break
+        end
+        tta = nextTta
+    end
+
+    futureRel = targetPos - gunPos - shooterVel * tta
+    local aimPos = buildAimPosAtAngle(gunPos, futureRel, angle)
+
+    if not hasVecValue(aimPos) then
+        return targetPos, targetPos, 0
+    end
+
+    -- Reject the arc if the turret can't elevate that steeply given the base's current tilt: the
+    -- shell would fall short. tta=0 makes solveStaticClear/CFBA_CanHit report it as no-solution.
+    if not highArcElevationReachable(base, gunPos, aimPos) then
+        return targetPos, targetPos, 0
+    end
+
+    return targetPos, aimPos, tta
+end
+
+-- Walk the shell arc ONCE (same integrator as the dataset build, in 3D with the inherited velocity)
+-- and return true only if it reaches the target (closest approach within IMPACT_HIT_RADIUS) WITHOUT
+-- crossing solid world first. Obstruction traces run only while the shell is still en route (outside
+-- CLEAR_TARGET_SKIP of the target) so the terminal descent is never read as a wall. Returns (ok, why)
+-- with why in {clear, blocked, short, notta, nodir} for the PBNC reject/hold responses.
+local function arcHitsClear(gunPos, aimPos, shooterVel, tta, targetPos)
+    if tta <= 0 then return false, "notta" end
+
+    local aimDir = (aimPos - gunPos):getNormalized()
+    if aimDir:getLengthSqr() <= 0 then return false, "nodir" end
+
+    local pos = gunPos + aimDir * MUZZLE_DIST
+    local vel = aimDir * (muzzleVelocity * U) + (shooterVel or ZERO_VEC)
+    local time = 0
+    local prev = pos
+    local traceStep = math.max(CLEAR_MIN_STEP, tta / CLEAR_MAX_TRACES)
+    local nextTrace = traceStep
+    local skipSq = CLEAR_TARGET_SKIP * CLEAR_TARGET_SKIP
+    local minSq = (pos - targetPos):getLengthSqr()
+
+    while time < tta do
+        local dt = math.min(TIME_STEP, tta - time)
+        local speed = vel:getLength()
+        if speed <= 0 then break end
+
+        local dragNum = (dragCoef * speed * speed) / 40
+        dragNum = math.min(dragNum * dt, speed * 0.9)
+
+        pos = pos + vel * dt
+        vel = vel + G * dt - vel:getNormalized() * dragNum
+        time = time + dt
+
+        local dSq = (pos - targetPos):getLengthSqr()
+        if dSq < minSq then minSq = dSq end
+
+        if dSq > skipSq and time >= nextTrace then
+            local tr = trace_line(prev, pos, nil, MASK_BRUSHONLY)
+            if tr.Hit and (tr.HitPos - targetPos):getLengthSqr() > skipSq then
+                return false, "blocked"
+            end
+            prev = pos
+            nextTrace = time + traceStep
+        end
+    end
+
+    if minSq <= IMPACT_HIT_RADIUS * IMPACT_HIT_RADIUS then return true, "clear" end
+    return false, "short"
+end
+
+-- Human-readable phrase for one arc's failure code, and the combined two-arc reason string.
+local function arcFailPhrase(label, why)
+    if why == "blocked" then return label .. " blocked by terrain" end
+    if why == "short" then return label .. " falls short" end
+    if why == "not built" then return label .. " not available" end
+    if why == "unreachable" then return label .. " unreachable" end
+    if why == "nodir" then return label .. " degenerate" end
+    return label .. " has no solution"
+end
+
+local function arcFailText(lowWhy, highWhy)
+    return arcFailPhrase("low arc", lowWhy) .. "; " .. arcFailPhrase("high arc", highWhy)
+end
+
+-- Terrain-aware mission solve: prefer the LOW/direct arc, fall back to the HIGH lob only when the
+-- low arc can't reach or is walled off, and return NO solution (tta = 0) when NEITHER shell path is
+-- clear -- so CFBA_CanHit rejects a mission the battery would just bury in a wall. The two arc walks
+-- are the expensive part, so the whole decision is cached per target for CLEAR_CACHE_TTL.
+local function solveStaticClear(base, targetPos)
+    local gun = I.Gun
+    if not VALIDGUN or not isValid(gun) or not base or not base:isValid()
+        or not hasVecValue(targetPos) then
+        return targetPos, targetPos, 0, targetPos, false, 0, "no valid gun/base/target"
+    end
+
+    local now = timer.curtime()
+    local cache = ClearCache
+    if cache and now - cache.time < CLEAR_CACHE_TTL
+        and (targetPos - cache.target):getLengthSqr() <= CLEAR_TARGET_EPS_SQ then
+        return cache.pred, cache.aim, cache.tta, cache.aim, cache.tta > 0, 0, cache.reason
+    end
+
+    local pred, aim, tta = targetPos, targetPos, 0
+    local reason = nil
+    local gunPos = getGunReferencePos(gun)
+
+    if gunPos == nil then
+        reason = "no gun reference position"
+    else
+        local shooterVel = getInheritedVelocity(gun)
+
+        local lPred, lAim, lTta = solveStaticIntercept(base, targetPos)
+        local lowOk, lowWhy = false, "no solution"
+        if lTta > 0 and hasVecValue(lAim) then
+            lowOk, lowWhy = arcHitsClear(gunPos, lAim, shooterVel, lTta, targetPos)
+        end
+
+        if lowOk then
+            pred, aim, tta = lPred, lAim, lTta
+        else
+            local hPred, hAim, hTta = solveStaticHighArc(base, targetPos)
+            local highOk, highWhy = false, (HIGH_D_MAX <= 0) and "not built" or "unreachable"
+            if hTta > 0 and hasVecValue(hAim) then
+                highOk, highWhy = arcHitsClear(gunPos, hAim, shooterVel, hTta, targetPos)
+            end
+
+            if highOk then
+                pred, aim, tta = hPred, hAim, hTta
+            else
+                reason = arcFailText(lowWhy, highWhy)
+            end
+        end
+    end
+
+    ClearCache = { target = targetPos, time = now, pred = pred, aim = aim, tta = tta, reason = reason }
+    return pred, aim, tta, aim, tta > 0, 0, reason
 end
 
 local function finishDataset()
@@ -394,10 +667,38 @@ local function finishDataset()
         DATASET = lookup
     end
 
+    HIGH_D_MIN = 0
+    HIGH_D_MAX = 0
+
+    if #HIGH_DATASET > 0 then
+        table.sort(HIGH_DATASET, function(a, b)
+            return a.distance < b.distance
+        end)
+
+        local highLookup = {}
+        for i = 1, #HIGH_DATASET do
+            local sample = HIGH_DATASET[i]
+            local last = highLookup[#highLookup]
+            if not last or sample.distance > last.distance + MIN_DISTANCE_STEP then
+                highLookup[#highLookup + 1] = sample
+            elseif sample.angle > last.angle then
+                highLookup[#highLookup] = sample
+            end
+        end
+        HIGH_DATASET = highLookup
+
+        for i = 1, #HIGH_DATASET do
+            local distance = HIGH_DATASET[i].distance
+            if HIGH_D_MIN == 0 or distance < HIGH_D_MIN then HIGH_D_MIN = distance end
+            if distance > HIGH_D_MAX then HIGH_D_MAX = distance end
+        end
+    end
+
     dprint("Dataset done for ", I.Gun:acfName(),
         " ammo=", I.Gun:acfAmmoType(),
         " pts=", #DATASET,
-        " maxD=", math.floor(GEN_MAX_DISTANCE))
+        " maxD=", math.floor(GEN_MAX_DISTANCE),
+        " highPts=", #HIGH_DATASET)
 
     fitCurve()
     return DATASET
@@ -481,9 +782,17 @@ local function stepDatasetGeneration(token)
         return
     end
 
-    local itersLeft = MAX_ITERS_PER_TICK
-    while itersLeft > 0 and not GEN_DONE do
-        if #DATASET >= MAX_DATASET_POINTS then
+    -- Max-CPU build: integrate until this tick's quota budget (QUOTA_RATIO_MAX) is spent, re-checking
+    -- every ADVANCE_CHUNK steps, then resume next tick (STEP_INTERVAL = 0). tickIters is a hard
+    -- backstop for the case getQuotaMax() reads 0 and isOverBudget() can't gate. A "continue"
+    -- trajectory keeps integrating WITHOUT advancing the angle, so one long flight still splits
+    -- across the budget. Descending impacts (past max range) feed the HIGH_DATASET for artillery.
+    local tickIters = 0
+    while not GEN_DONE do
+        if isOverBudget() then break end
+        if tickIters >= TICK_ITER_BACKSTOP then break end
+
+        if #DATASET >= MAX_DATASET_POINTS and #HIGH_DATASET >= MAX_DATASET_POINTS then
             GEN_DONE = true
             break
         end
@@ -496,54 +805,59 @@ local function stepDatasetGeneration(token)
             startSim(GEN_ANGLE, mv, md)
         end
 
-        local status, impactTime, impactDistance, used = advanceSim(dc, itersLeft)
-        itersLeft = itersLeft - used
+        local status, impactTime, impactDistance, used = advanceSim(dc, ADVANCE_CHUNK)
+        tickIters = tickIters + used
 
-        if status == "continue" then
-            break  -- trajectory not finished; resume next generation tick
-        end
-
-        if status == "skip" and GEN_MAX_DISTANCE > 0 then
-            -- Flight time exceeded MAX_TIME without impacting. Time-of-flight increases
-            -- MONOTONICALLY with launch angle, so every higher angle also exceeds MAX_TIME and
-            -- only "skip"s too. The useful low-arc envelope ends here -- stop instead of sweeping
-            -- dead high-angle trajectories to MAX_GEN_ANGLE. Dominant build cost for LOW-VELOCITY
-            -- rounds; the table is IDENTICAL (skipped angles never produced points). The
-            -- GEN_MAX_DISTANCE > 0 guard ignores the degenerate angle-0 skip before the arc starts.
-            GEN_DONE = true
-            break
-        end
-
-        if status == "impact" then
-            if impactDistance > MAX_DISTANCE_GU then
+        -- "continue" => same trajectory not finished; loop back (re-check budget) WITHOUT advancing
+        -- the angle. Anything else => trajectory done, handle + advance.
+        if status ~= "continue" then
+            if status == "skip" and GEN_MAX_DISTANCE > 0 then
+                -- Flight time exceeded MAX_TIME without impacting. Time-of-flight increases
+                -- MONOTONICALLY with launch angle, so every higher angle also only "skip"s. Stop
+                -- instead of sweeping dead trajectories to MAX_GEN_ANGLE; the table is IDENTICAL.
+                -- The GEN_MAX_DISTANCE > 0 guard ignores the degenerate angle-0 skip.
                 GEN_DONE = true
                 break
             end
 
-            if impactDistance + LOW_ARC_EPS < GEN_MAX_DISTANCE then
-                GEN_DESCENT_COUNT = GEN_DESCENT_COUNT + 1
-                if GEN_DESCENT_COUNT >= LOW_ARC_DESCENTS then
+            if status == "impact" then
+                if impactDistance > MAX_DISTANCE_GU then
                     GEN_DONE = true
                     break
                 end
-            else
-                GEN_DESCENT_COUNT = 0
-                if impactDistance > GEN_MAX_DISTANCE then
-                    GEN_MAX_DISTANCE = impactDistance
-                end
-                if impactDistance > GEN_LAST_DISTANCE + MIN_DISTANCE_STEP then
-                    DATASET[#DATASET + 1] = {
-                        distance = impactDistance,
-                        time = impactTime,
-                        angle = math.rad(GEN_ANGLE)
-                    }
-                    GEN_LAST_DISTANCE = impactDistance
+
+                if impactDistance + LOW_ARC_EPS < GEN_MAX_DISTANCE then
+                    -- Past max range and descending: this is the HIGH (lob) arc. Keep the sample so
+                    -- artillery can shoot across the map when the low arc can't reach (was an early
+                    -- LOW_ARC_DESCENTS stop that threw the whole high envelope away).
+                    GEN_DESCENT_COUNT = GEN_DESCENT_COUNT + 1
+                    if #HIGH_DATASET < MAX_DATASET_POINTS and impactDistance > MIN_DISTANCE_STEP then
+                        HIGH_DATASET[#HIGH_DATASET + 1] = {
+                            distance = impactDistance,
+                            time = impactTime,
+                            angle = math.rad(GEN_ANGLE)
+                        }
+                    end
+                else
+                    GEN_DESCENT_COUNT = 0
+                    if impactDistance > GEN_MAX_DISTANCE then
+                        GEN_MAX_DISTANCE = impactDistance
+                    end
+                    if #DATASET < MAX_DATASET_POINTS
+                        and impactDistance > GEN_LAST_DISTANCE + MIN_DISTANCE_STEP then
+                        DATASET[#DATASET + 1] = {
+                            distance = impactDistance,
+                            time = impactTime,
+                            angle = math.rad(GEN_ANGLE)
+                        }
+                        GEN_LAST_DISTANCE = impactDistance
+                    end
                 end
             end
-        end
 
-        GEN_ANGLE = GEN_ANGLE + GEN_STEP
-        GEN_STEP = math.min(GEN_STEP * GEN_STEP_GROWTH, GEN_STEP_MAX)
+            GEN_ANGLE = GEN_ANGLE + GEN_STEP
+            GEN_STEP = math.min(GEN_STEP * GEN_STEP_GROWTH, GEN_STEP_MAX)
+        end
     end
 
     if GEN_DONE then
@@ -562,6 +876,7 @@ local function generateDataset()
     end
 
     DATASET = {}
+    HIGH_DATASET = {}
     COEFFS = nil
     GEN_ANGLE = 0
     GEN_STEP = GEN_STEP_DEFAULT
@@ -573,6 +888,9 @@ local function generateDataset()
     SIM_ACTIVE = false
     D_MIN = 0
     D_MAX = 0
+    HIGH_D_MIN = 0
+    HIGH_D_MAX = 0
+    ClearCache = nil
 
     dprint("Starting dataset for ", I.Gun:acfName(), " ammo=", I.Gun:acfAmmoType())
 
@@ -653,7 +971,7 @@ local function initGun(value)
     UPDATE_TOKEN = UPDATE_TOKEN + 1
     VALIDGUN = false
     muzzleAttachmentIndex = 0
-    resetShooterTracking()
+    ClearCache = nil
 
     if not isValid(value) then
         dprint("initGun: value not valid")
@@ -684,17 +1002,23 @@ function CFBA_SolveStatic(base, targetPos)
     return solveStaticIntercept(base, targetPos or ZERO_VEC)
 end
 
+function CFBA_SolveStaticHigh(base, targetPos)
+    return solveStaticHighArc(base, targetPos or ZERO_VEC)
+end
+
+function CFBA_SolveStaticClear(base, targetPos)
+    return solveStaticClear(base, targetPos or ZERO_VEC)
+end
+
 -- GU -> whole-metre text for the human-readable reasons (U = m->GU, defined up top).
 local function metersText(gu)
     return math.floor(gu / U + 0.5) .. "m"
 end
 
--- Reachability gate for PBNC auto-accept ("only accept what we can hit"): the built dataset's
--- D_MIN/D_MAX bound the reachable ground range, so a target outside that band cannot be hit. Returns
--- false until the table is ready (D_MAX>0), so a battery never accepts a mission it can't verify.
--- This static lib has no per-shot impact verify, so this is a max-range gate (see the lead computer's
--- CFBA_CanHit for the true impact-sim version). SECOND return (only meaningful when false): a short
--- human-readable reason so the shared PBNC fire service can tell the operator why a mission is refused.
+-- Reachability for PBNC auto-accept ("simulate the shot; if we won't actually hit, don't accept"):
+-- true only when a shot arc reaches the target with an unobstructed path -- solveStaticClear checks
+-- the low arc, then the high lob, else rejects. Returns false until the table is built. SECOND
+-- return (only meaningful when false): a short human-readable reason for the [Battery] responses.
 function CFBA_CanHit(base, targetPos)
     if not (base and base:isValid()) then return false, "no valid base" end
     if not targetPos then return false, "no target position" end
@@ -706,9 +1030,13 @@ function CFBA_CanHit(base, targetPos)
     local off = targetPos - base:getPos()
     off:setZ(0)
     local d = off:getLength()
-    if d > D_MAX then return false, "out of range: " .. metersText(d) .. " > max " .. metersText(D_MAX) end
-    if d < D_MIN then return false, "inside minimum range: " .. metersText(d) .. " < min " .. metersText(D_MIN) end
-    return true
+    if d > D_MAX and (HIGH_D_MAX <= 0 or d > HIGH_D_MAX) then
+        local maxReach = (HIGH_D_MAX > D_MAX) and HIGH_D_MAX or D_MAX
+        return false, "out of range: " .. metersText(d) .. " > max " .. metersText(maxReach)
+    end
+    local _, _, tta, _, hit, _, reason = solveStaticClear(base, targetPos)
+    if tta > 0 and hit then return true end
+    return false, reason or "no ballistic solution"
 end
 
 function ballisticTime(distance)
