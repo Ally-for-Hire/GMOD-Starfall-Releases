@@ -4,7 +4,22 @@
 --@include allylib/general_algorithms.txt
 --@server
 
---- Version 0.23.2
+--- Version 0.24.0
+-- v0.24.0 fixes two coupled low-speed limit-cycle bugs (a rig that "never really moves"
+-- and welds that "keep welding and unwelding"). Both were memoryless actuators feeding
+-- back on the quantity they perturb -- classic bang-bang chatter:
+-- (1) CLUTCH SPAM (0<->1). clutchReleaseFromRPM mapped RPM->clutch with no state, so
+-- pressing W revved past ReleaseRPM (clutch snaps to engaged) -> the load bogged the
+-- engine below BiteRPM (clutch snaps to disengaged) -> free-rev -> repeat; torque only
+-- arrived in useless pulses. Fix: a rate-limited actuator (ClutchState / clutchEngage)
+-- eases toward the RPM target, and RELEASE is slower than ENGAGE, so a launch bog can't
+-- retract a clutch mid-bite -- it keeps feeding torque until road speed builds. Dials:
+-- CLUTCH_ENGAGE_RATE / CLUTCH_RELEASE_RATE.
+-- (2) WELD/UNWELD CHURN. setWeldLatches engaged the instant speed dipped below
+-- WELD_STOP_SPEED, so a rig pinned near 0 by bug (1) -- or a driver feathering throttle
+-- -- churned the weld constraint on/off every tick (the "have to manually undo it"
+-- mess). Fix: holdWeldLatches debounces engagement behind WELD_SETTLE_TIME of continuous
+-- stopped + no-input; releasing the hold stays immediate (safety first).
 -- v0.23.2: speed-compensated counter-steer (fixes "max speed severely capped"). With
 -- real brake authority restored by 0.23.1, the always-on flat corrector was firing
 -- near-constantly at cruise: yaw-rate noise for the same physical wobble grows with
@@ -184,6 +199,10 @@ BRAKE_SPEED_GATE = 50      -- km/h
 -- parked. Engaged only on a no-input near-stop, removed before any throttle applies.
 DISABLE_WELD_BRAKE = false -- true = spin-brake only (parity with the AIO's toggle)
 WELD_STOP_SPEED    = 4     -- km/h; below this with no input, the weld latches engage
+-- Engaging the moment speed dips below the gate churns weld/unweld when a rig hovers near
+-- the threshold or the driver feathers throttle. Require this many seconds of continuous
+-- stopped + no-input before welding; releasing the hold stays immediate (safety first).
+WELD_SETTLE_TIME   = 0.3   -- s of settled parking before the weld latches engage
 
 HAS_WHEELS                   = false
 DISABLE_NEUTRAL_STEER        = false
@@ -204,6 +223,14 @@ COUNTERSTEER_YAW_TAU   = 0.10  -- LIGHT sensor de-noise low-pass only (s). Keep 
                                -- added lag. Set 0 for raw yaw rate.
 
 CLUTCH_START = 0.8 -- start releasing clutch once RPM hits PowerMin * this
+-- The clutch actuator is RATE-LIMITED so it can't snap 1<->0 in a single tick. Applying
+-- the raw RPM target directly spammed the clutch: engaging bit the engine, RPM dropped
+-- back below BiteRPM, the target snapped to fully-disengaged, RPM recovered, repeat -- the
+-- 0<->1 launch chatter that never let the rig move. Release is deliberately SLOWER than
+-- engage so a momentary launch bog can't retract a clutch that is mid-bite. Units are
+-- clutch-fraction per second (THINK_DT applied per tick).
+CLUTCH_ENGAGE_RATE  = 3.0 -- toward engaged (0): ~1->0 in 0.33s. Raise for a snappier launch.
+CLUTCH_RELEASE_RATE = 1.0 -- toward disengaged (1): keep BELOW the engage rate to kill the spam.
 DEBUG_GEARS  = false
 -- DIAGNOSTIC: when true, the main loop times its own body with SysTime() and
 -- prints, once/sec to console: avg + max us/fire, fires/sec, and refreshes/sec.
@@ -290,6 +317,7 @@ OutputThrottle                = 0
 OutputLeftGear, OutputRightGear     = FORWARD_TRANSFER_GEAR, FORWARD_TRANSFER_GEAR
 OutputLeftClutch, OutputRightClutch = CLUTCH_FULL, CLUTCH_FULL
 OutputLeftBrake, OutputRightBrake   = MAX_BRAKE_POWER, MAX_BRAKE_POWER
+ClutchState                         = CLUTCH_FULL -- rate-limited clutch position; eases toward the RPM target
 
 CounterSteerYawF = 0      -- lightly low-passed yaw rate (deg/s)
 CounterSteerWarm = false  -- false until the low-pass is seeded this engagement
@@ -299,6 +327,7 @@ Wheels, WheelHas = {}, {} -- discovered drive-wheel entities (list + dedupe set)
 WheelCount       = 0
 WeldLatches      = {}     -- wheel entity -> SF weld constraint (the parked hold)
 Latched          = false  -- true while the weld latches are engaged
+WeldSettle       = 0      -- s of continuous want-hold accumulated; gates weld engagement (anti-churn)
 
 EngineStateDirty = true
 local function markDrivetrainDirty() EngineStateDirty = true end
@@ -590,6 +619,20 @@ local function setWeldLatches(engage)
         end
     end
     Latched = engage
+end
+
+-- Debounced hold: setWeldLatches engages the instant speed dips below the gate, so a rig
+-- hovering near WELD_STOP_SPEED (or a driver tapping throttle) churns weld/unweld every
+-- tick. This engages only after WELD_SETTLE_TIME of continuous want-hold; dropping the
+-- hold is immediate (and clears the timer so the next park must settle again).
+local function holdWeldLatches(wantHold)
+    if not wantHold then
+        WeldSettle = 0
+        setWeldLatches(false)
+        return
+    end
+    WeldSettle = math.min(WeldSettle + THINK_DT, WELD_SETTLE_TIME)
+    setWeldLatches(WeldSettle >= WELD_SETTLE_TIME)
 end
 
 ----------------------------------------------------------------------
@@ -988,6 +1031,7 @@ local function applyFailClosed()
     OutputLeftGear, OutputRightGear = FORWARD_TRANSFER_GEAR, FORWARD_TRANSFER_GEAR
     OutputThrottle = 0
     setBothSides(MAX_BRAKE_POWER, CLUTCH_FULL)
+    ClutchState = CLUTCH_FULL
     -- Keep any parked-hold welds while the drivetrain is missing (holding is safe and
     -- a dead wheel's weld auto-removes), but never hold against an invalid Base.
     if not isInputEntity(Base) then setWeldLatches(false) end
@@ -997,6 +1041,7 @@ end
 local function applyIdle()
     OutputThrottle = IDLE_THROTTLE
     setBothSides(MAX_BRAKE_POWER, CLUTCH_FULL)
+    ClutchState = CLUTCH_FULL
 end
 
 local function computeBrakePower(speed)
@@ -1014,6 +1059,22 @@ local function clutchReleaseFromRPM(rpm)
     local range = ReleaseRPM - BiteRPM
     if range <= 0 then return 0 end
     return 1 - clampValue((rpm - BiteRPM) / range, 0, 1)
+end
+
+-- Rate-limited clutch actuator. clutchReleaseFromRPM gives the instantaneous RPM target,
+-- but feeding it in raw makes the clutch spam 0<->1 (engaging bogs the engine below
+-- BiteRPM -> target snaps back to fully disengaged -> engine recovers -> repeat), so the
+-- rig never launches. ClutchState eases toward the target instead, and RELEASE (toward
+-- disengaged) moves slower than ENGAGE, so a transient launch bog can't retract a clutch
+-- that is mid-bite: it holds enough engagement to keep feeding torque until road speed
+-- builds and RPM recovers on its own. Reset to CLUTCH_FULL on any no-throttle path so each
+-- launch starts fully disengaged.
+local function clutchEngage(rpm)
+    local target = clutchReleaseFromRPM(rpm)
+    local rate   = (target < ClutchState) and CLUTCH_ENGAGE_RATE or CLUTCH_RELEASE_RATE
+    local step   = rate * THINK_DT
+    ClutchState  = ClutchState + clampValue(target - ClutchState, -step, step)
+    return ClutchState
 end
 
 local function chooseGearSlot(driveDir, speed, neutralSteer)
@@ -1219,7 +1280,7 @@ local function mainLogic()
 
     -- 5) Idle-while-parked: warm engine without letting it move; weld latches hold it.
     if not hasInput and speed < 1 and rpm < BiteRPM then
-        setWeldLatches(true)
+        holdWeldLatches(true)
         applyIdle()
         writeOutputs()
         return
@@ -1233,15 +1294,17 @@ local function mainLogic()
     if hasInput then
         -- Drop the parked-hold welds BEFORE any throttle: a wheel still welded to the
         -- Base when torque applies means the rig can't move.
-        setWeldLatches(false)
+        holdWeldLatches(false)
         OutputThrottle = 100
-        setBothSides(0, clutchReleaseFromRPM(rpm))
+        setBothSides(0, clutchEngage(rpm))
     else
         -- No input: the spin-brake bleeds the motion; once nearly stopped the weld
         -- latches take the final hold (zero creep at any weight). A rig pushed or
-        -- rolling above the gate is never held rigid mid-motion.
-        setWeldLatches(speed < WELD_STOP_SPEED)
+        -- rolling above the gate is never held rigid mid-motion. Clutch back to
+        -- disengaged so the next launch eases in from fully out.
+        holdWeldLatches(speed < WELD_STOP_SPEED)
         OutputThrottle = IDLE_THROTTLE
+        ClutchState    = CLUTCH_FULL
     end
 
     -- 7) Choose gear slot and resolve to a real ACF gear number.
