@@ -1047,7 +1047,10 @@ function ballisticTime(distance)
         return 0
     end
 
-    if distance < D_MIN then distance = D_MIN end
+    -- Lower-clamp to 0, not D_MIN: the dataset's synthetic zero anchor row keeps D_MIN at 0 today,
+    -- but clamping to D_MIN would silently pin close targets to the first real entry's (much longer)
+    -- flight time if that anchor ever changed. Explicit 0 removes the dependence.
+    if distance < 0 then distance = 0 end
     if distance > D_MAX then distance = D_MAX end
 
     local time = interpolateDistanceToTime(distance)
