@@ -1,0 +1,122 @@
+--@name Permanent Chip Hook Stress
+--@author Ally for Hire
+--@server
+
+-- Co-spawned contention fixture. It exercises actual Starfall hook and timer dispatch while
+-- remaining below a selectable share of this chip's quota instead of intentionally crashing it.
+
+local DEFAULT_WORK_UNITS = 128
+local DEFAULT_THINK_HOOKS = 4
+local DEFAULT_TIMER_HOOKS = 2
+local DEFAULT_TIMER_INTERVAL = 0.015
+local MAX_WORK_UNITS = 2048
+local MAX_THINK_HOOKS = 8
+local MAX_TIMER_HOOKS = 4
+local MAX_QUOTA_RATIO = 0.70
+local QUOTA_CHECK_INTERVAL = 16
+local TIMER_PREFIX = "permanent_chip_hook_stress_timer_"
+
+local Enabled = true
+local WorkUnits = DEFAULT_WORK_UNITS
+local ThinkHooks = DEFAULT_THINK_HOOKS
+local TimerHooks = DEFAULT_TIMER_HOOKS
+local TimerInterval = DEFAULT_TIMER_INTERVAL
+local AppliedTimerInterval = DEFAULT_TIMER_INTERVAL
+local HookCalls = 0
+local TimerCalls = 0
+local CompletedUnits = 0
+local SkippedCalls = 0
+local WorkState = 1
+
+wire.adjustInputs(
+    {"Enable", "WorkUnits", "ThinkHooks", "TimerHooks", "TimerInterval"},
+    {"NUMBER", "NUMBER", "NUMBER", "NUMBER", "NUMBER"}
+)
+wire.adjustOutputs(
+    {"HookCalls", "TimerCalls", "CompletedUnits", "SkippedCalls", "QuotaAverageUs", "QuotaUsedUs", "QuotaMaxUs"},
+    {"NUMBER", "NUMBER", "NUMBER", "NUMBER", "NUMBER", "NUMBER", "NUMBER"}
+)
+
+local function isWired(name)
+    local self = wire.self()
+    return self and self:isWired(name)
+end
+
+local function readConfig()
+    Enabled = not isWired("Enable") or wire.ports.Enable > 0
+    local requestedWork = isWired("WorkUnits") and wire.ports.WorkUnits or DEFAULT_WORK_UNITS
+    local requestedThink = isWired("ThinkHooks") and wire.ports.ThinkHooks or DEFAULT_THINK_HOOKS
+    local requestedTimer = isWired("TimerHooks") and wire.ports.TimerHooks or DEFAULT_TIMER_HOOKS
+    local requestedInterval = isWired("TimerInterval") and wire.ports.TimerInterval or DEFAULT_TIMER_INTERVAL
+    WorkUnits = math.max(1, math.min(MAX_WORK_UNITS, math.floor(requestedWork or DEFAULT_WORK_UNITS)))
+    ThinkHooks = math.max(0, math.min(MAX_THINK_HOOKS, math.floor(requestedThink or DEFAULT_THINK_HOOKS)))
+    TimerHooks = math.max(0, math.min(MAX_TIMER_HOOKS, math.floor(requestedTimer or DEFAULT_TIMER_HOOKS)))
+    TimerInterval = math.max(0.001, math.min(0.25, requestedInterval or DEFAULT_TIMER_INTERVAL))
+    if TimerInterval == AppliedTimerInterval then return end
+    AppliedTimerInterval = TimerInterval
+    for i = 1, MAX_TIMER_HOOKS do
+        timer.adjust(TIMER_PREFIX .. tostring(i), TimerInterval)
+    end
+end
+
+local function publishMetrics()
+    wire.ports.HookCalls = HookCalls
+    wire.ports.TimerCalls = TimerCalls
+    wire.ports.CompletedUnits = CompletedUnits
+    wire.ports.SkippedCalls = SkippedCalls
+    wire.ports.QuotaAverageUs = chip():getQuotaAverage() * 1000000
+    wire.ports.QuotaUsedUs = chip():getQuotaUsed() * 1000000
+    wire.ports.QuotaMaxUs = chip():getQuotaMax() * 1000000
+end
+
+local function quotaReady()
+    return chip():getQuotaUsed() < chip():getQuotaMax() * MAX_QUOTA_RATIO
+end
+
+local function runWork()
+    if not Enabled or not quotaReady() then
+        SkippedCalls = SkippedCalls + 1
+        return
+    end
+
+    for i = 1, WorkUnits do
+        WorkState = (WorkState * 1103515245 + 12345 + i) % 2147483647
+        CompletedUnits = CompletedUnits + 1
+        if i % QUOTA_CHECK_INTERVAL == 0 and not quotaReady() then
+            SkippedCalls = SkippedCalls + 1
+            return
+        end
+    end
+end
+
+local function runThink(index)
+    readConfig()
+    if index > ThinkHooks then return end
+    HookCalls = HookCalls + 1
+    runWork()
+    if index == ThinkHooks then publishMetrics() end
+end
+
+local function runTimer(index)
+    readConfig()
+    if index > TimerHooks then return end
+    TimerCalls = TimerCalls + 1
+    runWork()
+    publishMetrics()
+end
+
+for i = 1, MAX_THINK_HOOKS do
+    local index = i
+    hook.add("think", "permanent_chip_hook_stress_think_" .. tostring(index), function()
+        runThink(index)
+    end)
+end
+
+for i = 1, MAX_TIMER_HOOKS do
+    local index = i
+    timer.create(TIMER_PREFIX .. tostring(index), DEFAULT_TIMER_INTERVAL, 0, function()
+        runTimer(index)
+    end)
+end
+
+publishMetrics()

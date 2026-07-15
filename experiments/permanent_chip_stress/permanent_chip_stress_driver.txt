@@ -1,0 +1,80 @@
+--@name Permanent Chip Stress Driver
+--@author Ally for Hire
+--@server
+
+-- Reusable Wire source for stressing permanent chips. Wire the outputs to a chip under test.
+-- The driver changes every value on every think while preserving bounded array allocation.
+
+local MAX_ARRAY_SIZE = 512
+local MAX_STRING_SIZE = 4096
+local DEFAULT_ARRAY_SIZE = 256
+local DEFAULT_STEP_INTERVAL = 0.015
+local PREFIX = "pcstress_"
+
+local Enabled = true
+local ArraySize = DEFAULT_ARRAY_SIZE
+local StepInterval = DEFAULT_STEP_INTERVAL
+local Step = 0
+local NextStep = 0
+
+wire.adjustInputs({"Enable", "ArraySize", "Interval"}, {"NUMBER", "NUMBER", "NUMBER"})
+wire.adjustOutputs(
+    {"Number", "Number2", "Vector", "Angle", "String", "Array", "Entity", "Pulse", "Step"},
+    {"NUMBER", "NUMBER", "VECTOR", "ANGLE", "STRING", "ARRAY", "ENTITY", "NUMBER", "NUMBER"}
+)
+
+local function isWired(name)
+    local self = wire.self()
+    return self and self:isWired(name)
+end
+
+local function clampConfig()
+    Enabled = not isWired("Enable") or wire.ports.Enable > 0
+    local requestedSize = isWired("ArraySize") and wire.ports.ArraySize or DEFAULT_ARRAY_SIZE
+    local requestedInterval = isWired("Interval") and wire.ports.Interval or DEFAULT_STEP_INTERVAL
+    ArraySize = math.max(1, math.min(MAX_ARRAY_SIZE, math.floor(requestedSize or DEFAULT_ARRAY_SIZE)))
+    StepInterval = math.max(0.001, math.min(0.25, requestedInterval or DEFAULT_STEP_INTERVAL))
+end
+
+local function buildArray()
+    local values = {}
+    for i = 1, ArraySize do
+        values[i] = (Step * 13 + i * 7919) % 2147483647
+    end
+    return values
+end
+
+local function publish()
+    local angle = Angle(Step % 360, (Step * 3) % 360, (Step * 7) % 360)
+    local vector = Vector(
+        math.sin(Step * 0.17) * 100000,
+        math.cos(Step * 0.11) * 100000,
+        ((Step % 2001) - 1000) * 100
+    )
+
+    wire.ports.Number = Step
+    wire.ports.Number2 = -Step
+    wire.ports.Vector = vector
+    wire.ports.Angle = angle
+    local stringPrefix = PREFIX .. tostring(Step)
+    local targetStringLength = math.floor(MAX_STRING_SIZE * ArraySize / MAX_ARRAY_SIZE)
+    wire.ports.String = stringPrefix .. string.rep("X", math.max(0, targetStringLength - #stringPrefix))
+    wire.ports.Array = buildArray()
+    wire.ports.Entity = chip()
+    wire.ports.Pulse = Step % 2
+    wire.ports.Step = Step
+end
+
+local function stressTick()
+    clampConfig()
+    if not Enabled then return end
+
+    local now = timer.curtime()
+    if now < NextStep then return end
+    NextStep = now + StepInterval
+    Step = Step + 1
+    publish()
+end
+
+hook.add("think", "permanent_chip_stress_driver", stressTick)
+stressTick()

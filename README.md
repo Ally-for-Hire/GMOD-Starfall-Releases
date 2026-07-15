@@ -20,6 +20,7 @@ loads in-game.
 - `examples/`: small reference chips and demos.
 - `misc/`: standalone tools and utilities.
 - `defunct/`: archived scripts kept for reference.
+- `experiments/permanent_chip_stress/`: reusable input-spam and max-array fixtures for permanent-chip stress testing.
 - root `.txt` files: main released chips.
 
 ## Main Chips
@@ -75,6 +76,20 @@ loads in-game.
 4. For multi-chip systems, load and wire the matching companion chips together.
 5. When updating helper libraries, reload dependent chips so both client and
    server realms run the same helper version.
+
+## Permanent-chip stress workflow
+
+Before treating a persistent vehicle/battlefield chip as release-ready, run the fixtures in
+`experiments/permanent_chip_stress/README.md`: isolated idle, normal input spam, maximum arrays,
+fast/slow cadence edges, rewire churn, hook/timer contention, then a multi-chip fleet. Run an
+available static source check followed by a real Starfall compile before live stress. Measure
+the isolated target with a separate quota monitor that records `getQuotaAverage()` and
+`getQuotaMax()`; use tail mean/CI95 only when stable, otherwise report p50/p95/max. Compare progress
+and value-integrity outputs against the shipped expectation JSON so a silent no-op cannot pass only
+because it avoided an exception. Run the documented Source lag profiles as separate network,
+server-frame, and client-frame axes before combining them. For HUD/render chips, record measured-window
+target render-callback execution, both realm quota limits, frame p95/p99/max, and 1% low FPS. Static scores
+or registered hook names alone are not live performance/execution proof.
 
 ## Notes
 

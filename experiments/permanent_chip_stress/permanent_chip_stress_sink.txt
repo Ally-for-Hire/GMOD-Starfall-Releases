@@ -1,0 +1,66 @@
+--@name Permanent Chip Stress Sink
+--@author Ally for Hire
+--@server
+
+-- Diagnostic endpoint for the stress driver. It intentionally consumes the largest values
+-- produced by the driver and exposes cheap counters for wiring/array truncation checks.
+
+local MAX_ARRAY_SIZE = 512
+local Samples = 0
+local LastArrayLength = 0
+local LastArrayChecksum = 0
+local LastNumber = 0
+local LastStringLength = 0
+local LastEntityValid = 0
+local LastVectorLength = 0
+local LastAngle = Angle(0, 0, 0)
+
+wire.adjustInputs(
+    {"Number", "Number2", "Vector", "Angle", "String", "Array", "Entity", "Pulse", "Step"},
+    {"NUMBER", "NUMBER", "VECTOR", "ANGLE", "STRING", "ARRAY", "ENTITY", "NUMBER", "NUMBER"}
+)
+wire.adjustOutputs(
+    {"Samples", "ArrayLength", "ArrayChecksum", "Number", "StringLength", "EntityValid", "VectorLength", "QuotaAverageUs", "QuotaUsedUs", "QuotaMaxUs"},
+    {"NUMBER", "NUMBER", "NUMBER", "NUMBER", "NUMBER", "NUMBER", "NUMBER", "NUMBER", "NUMBER", "NUMBER"}
+)
+
+local function sample()
+    local values = wire.ports.Array
+    local arrayLength = 0
+    local arrayChecksum = 0
+    if type(values) == "table" then
+        arrayLength = math.min(MAX_ARRAY_SIZE, #values)
+        for i = 1, arrayLength do
+            arrayChecksum = (arrayChecksum + (tonumber(values[i]) or 0)) % 2147483647
+        end
+    end
+
+    Samples = Samples + 1
+    LastArrayLength = arrayLength
+    LastArrayChecksum = arrayChecksum
+    LastNumber = wire.ports.Number
+    LastStringLength = #(tostring(wire.ports.String or ""))
+    LastEntityValid = wire.ports.Entity and wire.ports.Entity:isValid() and 1 or 0
+    LastVectorLength = wire.ports.Vector and wire.ports.Vector:getLength() or 0
+    LastAngle = wire.ports.Angle or LastAngle
+
+    wire.ports.Samples = Samples
+    wire.ports.ArrayLength = LastArrayLength
+    wire.ports.ArrayChecksum = LastArrayChecksum
+    wire.ports.Number = LastNumber
+    wire.ports.StringLength = LastStringLength
+    wire.ports.EntityValid = LastEntityValid
+    wire.ports.VectorLength = LastVectorLength
+    wire.ports.QuotaAverageUs = chip():getQuotaAverage() * 1000000
+    wire.ports.QuotaUsedUs = chip():getQuotaUsed() * 1000000
+    wire.ports.QuotaMaxUs = chip():getQuotaMax() * 1000000
+end
+
+hook.add("input", "permanent_stress_sink_sample", sample)
+
+wire.ports.Samples = 0
+wire.ports.ArrayLength = 0
+wire.ports.StringLength = 0
+wire.ports.EntityValid = 0
+wire.ports.VectorLength = 0
+sample()

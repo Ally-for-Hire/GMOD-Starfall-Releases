@@ -1,0 +1,50 @@
+--@name Permanent Chip Client Stress
+--@author Ally for Hire
+--@shared
+
+-- Self-contained client workload for client-bench and co-spawned HUD contention tests.
+-- It deliberately does not enable the HUD; the owner or benchmark harness controls HUD state.
+
+if SERVER then return end
+
+local DRAW_OPS = 192
+local BURST_DRAW_OPS = 512
+local BURST_EVERY_FRAMES = 120
+local THINK_WORK_UNITS = 256
+
+local RenderFrames = 0
+local ThinkAccumulator = 0
+local Width = 1024
+local Height = 768
+
+local hook_add = hook.add
+local render_drawRect = render.drawRect
+local render_getResolution = render.getResolution
+local render_setColor = render.setColor
+local StressColor = Color(80, 190, 255, 150)
+
+local function clientThinkStress()
+    local value = ThinkAccumulator + 0.125
+    for i = 1, THINK_WORK_UNITS do
+        value = (value * 1.0009765625 + i * 0.000244140625) % 4096
+    end
+    ThinkAccumulator = value
+end
+
+local function clientDrawStress()
+    RenderFrames = RenderFrames + 1
+    if RenderFrames == 1 then Width, Height = render_getResolution() end
+
+    local drawOps = DRAW_OPS
+    if RenderFrames % BURST_EVERY_FRAMES == 0 then drawOps = BURST_DRAW_OPS end
+
+    render_setColor(StressColor)
+    for i = 1, drawOps do
+        local x = (i * 37 + RenderFrames * 3) % Width
+        local y = (i * 53 + RenderFrames * 2) % Height
+        render_drawRect(x, y, 2, 2)
+    end
+end
+
+hook_add("think", "permanent_client_think_stress", clientThinkStress)
+hook_add("drawhud", "permanent_client_draw_stress", clientDrawStress)

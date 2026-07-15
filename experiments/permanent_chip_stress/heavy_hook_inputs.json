@@ -1,0 +1,7 @@
+{
+  "Enable": 1,
+  "WorkUnits": 2048,
+  "ThinkHooks": 8,
+  "TimerHooks": 4,
+  "TimerInterval": 0.001
+}
