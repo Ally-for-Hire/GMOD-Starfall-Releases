@@ -552,7 +552,6 @@ local function handleAward(sender, id, pos, rounds, name, netName)
     local now = timer.curtime()
     if not pending or pending.expire <= now or not isValid(sender)
         or sender ~= pending.owner or pending.net ~= curNet or netName ~= pending.net then
-        if id then pendingAwards[id] = nil end
         return
     end
     pendingAwards[id] = nil
