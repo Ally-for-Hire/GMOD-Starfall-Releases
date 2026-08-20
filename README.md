@@ -27,11 +27,15 @@ loads in-game.
 
 - `2024_physical_gun_controller.txt`: physical gun/aimer controller.
 - `ally_mobility_hours.txt`: ACF vehicle mobility controller.
+- `arma_hud_true.txt`: Arma-style HUD WIP.
 - `lowlag_multi_function_displays.txt`: multi-function display system.
+- `lowlag_radar_display.txt`: simple radar contact HUD display.
 - `lowlag_radar_track.txt`: low-lag radar tracking chip.
+- `lowlag_system_condenser.txt`: condensed RWR/MWR HUD WIP.
 - `merydians_camera_chip.txt`: seat-driver camera and aim output chip.
 - `merydians_public_gun_controller.txt`: public ballistic gun controller.
 - `merydians_sensor_suite.txt`: sensor suite and display companion.
+- `pbnc_network_controller.txt`: persistent battlefield command-net controller.
 
 ## Core Libraries
 

@@ -1,22 +1,27 @@
+-- sftool-allow: PREFLIGHT_LUA-PARSE-SKIPPED intentional GLua continue keeps sensor scan flat
+-- sftool-allow: WIRE_PORT_SURFACE public sensor contract
 --@name Merydian's Sensor Suite
 --@author Ally for Hire / Merydian9
---@include allylib/simple_wire_helper.txt
---@include allylib/general_algorithms.txt
 --@server
 
-require("allylib/simple_wire_helper.txt")
-require("allylib/general_algorithms.txt")
-
-updateInputs("Radar1:entity Poll1:array Radar2:entity Poll2:array Radar3:entity Poll3:array Radar4:entity Poll4:array")
-unnetworkInputs(true)
-updateOutputs("Position:ARRAY Velocity:ARRAY Owner:ARRAY IDs:ARRAY Times:ARRAY")
+wire.adjustPorts(
+    {
+        Radar1 = "entity", Poll1 = "array", Radar2 = "entity", Poll2 = "array",
+        Radar3 = "entity", Poll3 = "array", Radar4 = "entity", Poll4 = "array"
+    },
+    {
+        Position = "array", Velocity = "array", Owner = "array", Owners = "array",
+        IDs = "array", Times = "array", Entities = "array"
+    }
+)
 
 SELF = chip()
-PRUNE_INTERVAL = 0.05
-CONTACT_TTL = 0.3
-HEARTBEAT_INTERVAL = 0.5
-NextPrune = 0
-NextHeartbeat = 0
+SELF_WL = wire.self()
+InvalidEntity = entity(0)
+ZERO_VEC = Vector()
+MAX_SENSOR_CONTACTS = 64 -- preserves radar detail while bounding copies and output arrays
+MAX_TOTAL_CONTACTS = MAX_SENSOR_CONTACTS * 4
+MISSILE_ID_BASE = -1 -- normal ACF radar IDs are positive entity indices
 Sensors = {}
 PendingSensorMask = 0
 ActiveSensorMask = 0
@@ -28,12 +33,15 @@ OutVelocity = {}
 OutOwner = {}
 OutIDs = {}
 OutTimes = {}
+OutEntities = {}
 OutCount = 0
 IdList = {}
 
-curtime = timer.curtime
+timer_curtime = timer.curtime
+wire_delete = wire.delete
+wire_create = wire.create
 
-local handleWirelinkData, publishContacts
+local handleWirelinkData, publishContacts, clearSensorContacts, pruneUnseenContacts
 
 local function copyVector(value)
     if value == nil then return ZERO_VEC end
@@ -63,41 +71,26 @@ local function rebuildActiveSensorMask()
     end
 
     ActiveSensorMask = mask
-    PendingSensorMask = 0
-    BatchDirty = false
+    local pending = 0
+    for i = 1, 4 do
+        local bit = sensorBit(i)
+        if Sensors[i] ~= nil and maskHasBit(PendingSensorMask, bit) then
+            pending = pending + bit
+        end
+    end
+    PendingSensorMask = pending
 end
 
 local function batchComplete()
     return ActiveSensorMask == 0 or PendingSensorMask == ActiveSensorMask
 end
 
-hook.add("think", "MSS_main", function()
-    local time = curtime()
-    if time < NextPrune then return end
-    NextPrune = time + PRUNE_INTERVAL
-
-    local pruned = false
-    for id, contact in pairs(Contacts) do
-        if time - contact.Time >= CONTACT_TTL then
-            Contacts[id] = nil
-            pruned = true
-        end
-    end
-
-    if pruned then
-        BatchDirty = true
-    end
-
-    if batchComplete() and (BatchDirty or time >= NextHeartbeat) then
-        publishContacts()
-    end
-end)
-
-local function handlePositionInput(posWl, num)
+local function handlePositionInput(pollWl, num)
     if Sensors[num] == nil then return end
-    if posWl == nil then return end
+    if pollWl == nil then return end
 
-    local valid, changed = handleWirelinkData(posWl, Sensors[num])
+    local sensor = Sensors[num]
+    local valid, changed = handleWirelinkData(pollWl, sensor, num)
     if not valid then return end
 
     if changed then
@@ -109,64 +102,174 @@ local function handlePositionInput(posWl, num)
         PendingSensorMask = PendingSensorMask + bit
     end
 
-    if BatchDirty and batchComplete() then
-        publishContacts()
+    if batchComplete() then
+        if BatchDirty then
+            publishContacts()
+        else
+            PendingSensorMask = 0
+        end
     end
 end
 
-function handleWirelinkData(posWl, wl)
-    if #posWl == 0 then return true, false end
+clearSensorContacts = function(num)
+    local bit = sensorBit(num)
+    local checked = 0
 
-    local velWl = wl.Velocity
-    local ownerWl = wl.Owner
-    local idsWl = wl.IDs
+    for _, contact in pairs(Contacts) do
+        checked = checked + 1
+        if checked > MAX_TOTAL_CONTACTS then break end
+        if maskHasBit(contact.SensorMask or 0, bit) then
+            contact.SensorMask = contact.SensorMask - bit
+        end
+    end
+end
 
-    if (#velWl + #ownerWl + #idsWl) ~= #posWl * 3 then return false, false end
-
-    local time = curtime()
+pruneUnseenContacts = function(num, frame)
     local changed = false
+    local checked = 0
+    local bit = num and sensorBit(num)
 
-    for i = 1, #posWl do
-        local id = idsWl[i]
+    for id, contact in pairs(Contacts) do
+        checked = checked + 1
+        if checked > MAX_TOTAL_CONTACTS then break end
+        if num ~= nil and contact.Seen[num] ~= frame and maskHasBit(contact.SensorMask or 0, bit) then
+            contact.SensorMask = contact.SensorMask - bit
+        end
+        if (contact.SensorMask or 0) == 0 then
+            Contacts[id] = nil
+            changed = true
+        end
+    end
+
+    return changed
+end
+
+function handleWirelinkData(velWl, sensor, num)
+    local wl = sensor.Wirelink
+    if wl == nil then return false, false end
+
+    if type(velWl) ~= "table" then return false, false end
+    if #velWl == 0 and next(Contacts) == nil then return true, false end
+
+    local ownerWl
+    local idsWl
+    local entitiesWl
+    if sensor.Missile then
+        entitiesWl = velWl
+    else
+        local posWl = wl.Position
+        if type(posWl) ~= "table" then return false, false end
+        ownerWl = wl.Owner
+        idsWl = wl[sensor.IDsOutput]
+        if type(ownerWl) ~= "table" or type(idsWl) ~= "table" or #velWl ~= #posWl then return false, false end
+        if (#velWl + #ownerWl + #idsWl) ~= #posWl * 3 then return false, false end
+    end
+
+    local changed = false
+    local time
+    sensor.Frame = (sensor.Frame or 0) + 1
+    local frame = sensor.Frame
+    local bit = sensorBit(num)
+    local sampleCount = sensor.Missile and #entitiesWl or #velWl
+    for i = 1, math.min(sampleCount, MAX_SENSOR_CONTACTS) do
+        local entity = sensor.Missile and entitiesWl[i] or InvalidEntity
+        if sensor.Missile then
+            if entity == nil or not isValid(entity) then continue end
+        end
+        local pos = sensor.Missile and entity:getPos() or wl.Position[i]
+        local vel = sensor.Missile and entity:getVelocity() or velWl[i]
+        local id = sensor.Missile and MISSILE_ID_BASE - entity:entIndex() or idsWl[i]
         if id == nil then continue end
 
-        local pos = posWl[i]
-        local vel = velWl[i]
+        local owner = sensor.Missile and "" or ownerWl[i]
         local contact = Contacts[id]
 
         if contact == nil then
-            contact = {}
+            contact = { SensorMask = bit, Seen = {} }
             Contacts[id] = contact
-        elseif sameVector(contact.Position, pos) and sameVector(contact.Velocity, vel) and contact.Owner == ownerWl[i] then
-            contact.Time = time
+        elseif contact.Seen[num] ~= frame - 1 then
+            contact.SensorMask = (contact.SensorMask or 0) + bit
+        elseif sameVector(contact.Position, pos)
+            and sameVector(contact.Velocity, vel)
+            and contact.Owner == owner
+            and contact.Entity == entity then
+            contact.Seen[num] = frame
             continue
         end
 
+        contact.Seen[num] = frame
         contact.Position = copyVector(pos)
         contact.Velocity = copyVector(vel)
-        contact.Owner = ownerWl[i]
+        contact.Owner = owner
+        contact.Entity = entity
+        time = time or timer_curtime()
         contact.Time = time
         changed = true
     end
+
+    if pruneUnseenContacts(num, frame) then changed = true end
 
     return true, changed
 end
 
 local function handleRadarInput(ent, num)
-    if ent == nil or not isValid(ent) or ent:getClass() ~= "acf_radar" then
+    local pollName = "Poll" .. num
+    local function deletePoll()
+        if SELF_WL:isWired(pollName) then wire_delete(SELF, pollName) end
+    end
+    if ent == nil or not isValid(ent) then
+        clearSensorContacts(num)
+        local changed = pruneUnseenContacts()
         Sensors[num] = nil
-        safeWireDelete(SELF, "Poll" .. num)
+        deletePoll()
         rebuildActiveSensorMask()
+        if changed or (BatchDirty and batchComplete()) then publishContacts() end
         return
     end
 
-    Sensors[num] = ent:getWirelink()
-    safeWireCreate(SELF, ent, "Poll" .. num, "Position")
+    local class = ent:getClass()
+    if class ~= "acf_radar" and class ~= "acf_missileradar" then
+        clearSensorContacts(num)
+        local changed = pruneUnseenContacts()
+        Sensors[num] = nil
+        deletePoll()
+        rebuildActiveSensorMask()
+        if changed or (BatchDirty and batchComplete()) then publishContacts() end
+        return
+    end
+
+    local wl = ent:getWirelink()
+    local missileRadar = class == "acf_missileradar"
+    local idsOutput = wl:outputType("IDs") == "ARRAY" and "IDs"
+        or wl:outputType("ID") == "ARRAY" and "ID"
+
+    local missileEntities = missileRadar and wl:outputType("Entities") == "ARRAY"
+    local normalOutputs = wl:outputType("Position") == "ARRAY" and wl:outputType("Velocity") == "ARRAY"
+        and wl:outputType("Owner") == "ARRAY" and idsOutput ~= nil
+    if (missileRadar and not missileEntities) or (not missileRadar and not normalOutputs) then
+        clearSensorContacts(num)
+        local changed = pruneUnseenContacts()
+        Sensors[num] = nil
+        deletePoll()
+        rebuildActiveSensorMask()
+        if changed or (BatchDirty and batchComplete()) then publishContacts() end
+        return
+    end
+
+    clearSensorContacts(num)
+    local changed = pruneUnseenContacts()
+    local bit = sensorBit(num)
+    if maskHasBit(PendingSensorMask, bit) then
+        PendingSensorMask = PendingSensorMask - bit
+    end
+    Sensors[num] = { Wirelink = wl, Missile = missileRadar, IDsOutput = idsOutput }
+    if SELF_WL:isWired(pollName) then wire_delete(SELF, pollName) end
+    wire_create(SELF, ent, pollName, missileRadar and "Entities" or "Velocity")
     rebuildActiveSensorMask()
+    if changed or (BatchDirty and batchComplete()) then publishContacts() end
 end
 
 publishContacts = function()
-    local time = curtime()
     local count = 0
 
     for id, _ in pairs(Contacts) do
@@ -189,6 +292,7 @@ publishContacts = function()
         OutOwner[i] = contact.Owner
         OutIDs[i] = id
         OutTimes[i] = contact.Time
+        OutEntities[i] = contact.Entity
     end
 
     for i = count + 1, OutCount do
@@ -197,25 +301,32 @@ publishContacts = function()
         OutOwner[i] = nil
         OutIDs[i] = nil
         OutTimes[i] = nil
+        OutEntities[i] = nil
     end
     OutCount = count
 
-    Outputs.Position:update(OutPosition)
-    Outputs.Velocity:update(OutVelocity)
-    Outputs.Owner:update(OutOwner)
-    Outputs.IDs:update(OutIDs)
-    Outputs.Times:update(OutTimes)
-    NextHeartbeat = time + HEARTBEAT_INTERVAL
+    wire.ports.Position = OutPosition
+    wire.ports.Velocity = OutVelocity
+    wire.ports.Owner = OutOwner
+    wire.ports.Owners = OutOwner
+    wire.ports.IDs = OutIDs
+    wire.ports.Times = OutTimes
+    wire.ports.Entities = OutEntities
     PendingSensorMask = 0
     BatchDirty = false
 end
 
-Inputs.Radar1:addTrigger(function(ent) handleRadarInput(ent, 1) end)
-Inputs.Radar2:addTrigger(function(ent) handleRadarInput(ent, 2) end)
-Inputs.Radar3:addTrigger(function(ent) handleRadarInput(ent, 3) end)
-Inputs.Radar4:addTrigger(function(ent) handleRadarInput(ent, 4) end)
-
-Inputs.Poll1:addTrigger(function(ent) handlePositionInput(ent, 1) end)
-Inputs.Poll2:addTrigger(function(ent) handlePositionInput(ent, 2) end)
-Inputs.Poll3:addTrigger(function(ent) handlePositionInput(ent, 3) end)
-Inputs.Poll4:addTrigger(function(ent) handlePositionInput(ent, 4) end)
+hook.add("input", "MSS_input", function(name, value)
+    if name == nil then return end
+    if value == nil and name ~= "Radar1" and name ~= "Radar2"
+        and name ~= "Radar3" and name ~= "Radar4" then return end
+    if name == "Radar1" then handleRadarInput(value, 1)
+    elseif name == "Radar2" then handleRadarInput(value, 2)
+    elseif name == "Radar3" then handleRadarInput(value, 3)
+    elseif name == "Radar4" then handleRadarInput(value, 4)
+    elseif name == "Poll1" then handlePositionInput(value, 1)
+    elseif name == "Poll2" then handlePositionInput(value, 2)
+    elseif name == "Poll3" then handlePositionInput(value, 3)
+    elseif name == "Poll4" then handlePositionInput(value, 4)
+    end
+end)

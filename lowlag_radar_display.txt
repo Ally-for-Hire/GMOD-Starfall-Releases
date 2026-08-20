@@ -9,89 +9,86 @@ require("allylib/simple_wire_helper.txt")
 require("allylib/general_algorithms.txt")
 require("allylib/helpful_hud_functions.txt")
 
-NAME_PREFIX = "LRD_"
-CHIP = chip()
+local NAME_PREFIX = "LRD_"
+local SELF = SELF()
 
 if SERVER then
-    updateInputs("Radar:entity Position:array IDs:array Owner:array")
+    updateInputs("Radar:entity Position:array ID:array Owner:array")
     unnetworkInputs(true)
-    Inputs.Position:enableNetworking(true)
-    Inputs.Owner:enableNetworking(true)
-    Inputs.IDs:enableNetworking(true)
+    networkInputs("Position ID Owner")
 
     Inputs.Radar:addTrigger(function(ent)
         if ent ~= nil and isValid(ent) then
             local successes = 0
-            successes = successes + (safeWireCreate(CHIP, ent, "Position", "Position") and 1 or 0)
-            successes = successes + (safeWireCreate(CHIP, ent, "Owner", "Owner") and 1 or 0)
-            successes = successes + (safeWireCreate(CHIP, ent, "IDs", "IDs") and 1 or 0)
-            
+            successes = successes + (safeWireCreate(SELF, ent, "Position", "Position") and 1 or 0)
+            successes = successes + (safeWireCreate(SELF, ent, "Owner", "Owner") and 1 or 0)
+            successes = successes + (safeWireCreate(SELF, ent, "ID", "ID") and 1 or 0)
+
             if successes == 3 then return end
         end
-        
-        safeWireDelete(CHIP, "Position")
-        safeWireDelete(CHIP, "Owner")
-        safeWireDelete(CHIP, "IDs")
+
+        safeWireDelete(SELF, "Position")
+        safeWireDelete(SELF, "Owner")
+        safeWireDelete(SELF, "ID")
     end)
 end
 
 if CLIENT then
-    FONT_MAIN = render.createFont("Default", 16, 400, nil, nil, true)
-    COLOR_MAIN = Color(50, 255, 50)
-    RT_BOX = initRT("Display Box")
-    
-    AvailablePositions = {}
-    AvailableOwner = {}
-    OwnerRevision = 0
-    AvailableIDs = {}
-    IDRevision = 0
-    resx, resy = render.getResolution()
-    x = resx / 2
-    y = resy / 2
+    local FONT_MAIN = render.createFont("Default", 16, 400, nil, nil, true)
+    local COLOR_MAIN = Color(50, 255, 50)
+    local RT_BOX = initRT("Display Box")
+
+    local MAX_CONTACTS = 64
+    local AvailablePositions = {}
+    local AvailableOwner = {}
+    local OwnerRevision = 0
+    local AvailableID = {}
+    local IDRevision = 0
+    local resx, resy = render.getResolution()
+    local x, y = resx / 2, resy / 2
 
     hook.add("drawhud", NAME_PREFIX .. "mainDrawLoop", function()
-        if (#AvailableOwner + #AvailableIDs) ~= #AvailablePositions * 2 then return end
+        if (#AvailableOwner + #AvailableID) ~= #AvailablePositions * 2 then return end
         if OwnerRevision ~= IDRevision then return end
-        
+
         font(FONT_MAIN)
         color(COLOR_MAIN)
-            
+
         local coords
-        local cachedScreenPos = {}
-        for idx, pos in pairs(AvailablePositions) do
+        for idx = 1, math.min(#AvailablePositions, MAX_CONTACTS) do
+            local pos = AvailablePositions[idx]
             coords = pos:toScreen()
-            cachedScreenPos[idx] = coords
-            local id = AvailableIDs[idx]
+            local id = AvailableID[idx]
             local name = AvailableOwner[idx]
-            
+
             textSimple(coords.x, coords.y - 30, name, TEXT_ALIGN.CENTER, TEXT_ALIGN.CENTER)
             textSimple(coords.x, coords.y + 30, "ID " .. id, TEXT_ALIGN.CENTER, TEXT_ALIGN.CENTER)
             drawCenterRT(coords.x, coords.y, RT_BOX, 2)
         end
     end)
-    
+
     hook.add("RenderOffscreen", NAME_PREFIX .. "drawStaticElements", function()
         local x = 512
         local y = 512
-        
+
         selectClearRT(RT_BOX)
             color(COL_BLACK)
             centerRectOutline(x, y, 58, 58, 4)
             color(COL_WHITE)
             centerRectOutline(x, y, 56, 56, 2)
-        
+
         hook.remove("RenderOffscreen", NAME_PREFIX .. "drawStaticElements")
     end)
 
-    NetVars.Position:addTrigger(function() 
+    NetVars.Position:addTrigger(function()
         AvailablePositions = NetVars.Position:get()
     end)
-    NetVars.Owner:addTrigger(function() 
+    NetVars.Owner:addTrigger(function()
         AvailableOwner = NetVars.Owner:get()
         OwnerRevision = OwnerRevision + 1
     end)
-    NetVars.IDs:addTrigger(function() 
-        AvailableIDs = NetVars.IDs:get()
+    NetVars.ID:addTrigger(function()
+        AvailableID = NetVars.ID:get()
         IDRevision = IDRevision + 1
     end)
 end

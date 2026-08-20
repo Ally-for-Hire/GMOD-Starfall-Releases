@@ -7,66 +7,863 @@
 require("allylib/helpful_hud_functions.txt")
 require("allylib/simple_wire_helper.txt")
 
-local P = player()
-local O = owner()
-local PREF = "aht_"
-local VEHICLE_NAME = "M1A2T Abrams"
+local function safeOwner()
+    local ok, value = pcall(owner)
+    if ok then return value end
+    return nil
+end
+
+local function safePlayer()
+    local ok, value = pcall(player)
+    if ok then return value end
+    return nil
+end
+
+local SELF = chip()
+local O = safeOwner()
+local P = safePlayer()
+local PREF = "AHT_" .. SELF:entIndex() .. "_"
+local NET_SNAPSHOT = PREF .. "snapshot"
+
+-- HUD state does not need the gun-controller's 20 Hz cadence. Five snapshots per second
+-- keeps reload/ready/fuel feedback responsive while halving recurring server net work.
+local SNAPSHOT_RATE = 0.2
+local DETAIL_RATE = 0.25
+local DEFAULT_SPEED_CONVERSION = 1 / 17.6
+local DEFAULT_UNIT_NAME = "KPH"
+local DEFAULT_TANK_NAME = "MT8105"
+local MAX_GUN_INPUTS = 4
+local MAX_SECONDARY_GUNS = MAX_GUN_INPUTS - 1
+local MAX_ENTITY_INPUTS = 8
+local MAX_NET_STRING = 64
+local SNAPSHOT_BUDGET_BYTES = 1024 -- bounded payload is below this; leave room for net framing
+local RETICLE_FAR_DISTANCE = 12000
+
+local DEFAULT_GUN_NAMES = {
+    "105mm Smoothbore Cannon",
+    "Rotary Missile Defense System",
+    "Machine Gun",
+    "Smokes"
+}
+
+local DEFAULT_ENTITY_NAMES = {
+    "ENG",
+    "TUFP",
+    "TLFP",
+    "UFP",
+    "LFP",
+    "SRAD",
+    "TRAD",
+    "YUH"
+}
+
+local COL_MAIN = Color(255, 255, 255, 255)
+local COL_OUTLINE = Color(0, 0, 0, 255)
+local COL_BG = Color(0, 0, 0, 150)
+local COL_BG_SOFT = Color(0, 0, 0, 125)
+local COL_RED = Color(255, 0, 0, 255)
+local COL_DARK_TEXT = Color(50, 50, 50, 255)
+local MAT_GPS
+local MAT_BORDER
+
+local _round = math.round
+local _ceil = math.ceil
+local _floor = math.floor
+local _min = math.min
+local _max = math.max
+local _upper = string.upper
+local _format = string.format
+local timer_curtime = timer.curtime
+
+local function boundedText(value)
+    return string.sub(tostring(value or ""), 1, MAX_NET_STRING)
+end
+local HUDResX = 0
+local HUDResY = 0
+local NextResolutionRefresh = 0
+local COL_CRITICAL = Color(255, 255, 255, 255)
+local HUD_SCALE = 1
+local STATIC_MODE = false
+local STATIC_RT = "AHT_" .. SELF:entIndex() .. "_static"
+local StaticDirty = true
+local HUD_LAYOUT = {
+    tank = { x = 250, titleY = 40, speedX = 350, speedY = 85, fuelY = 123 },
+    compass = { x = 0, y = -125, headingY = -225 },
+    fcs = { x = -525, y = 65 },
+    gun = { x = -250, y = 40, barY = 55, mainY = 90, detailY = 145 },
+    criticals = { x = 90, y = 83 },
+    reticle = { readyX = -20, readyY = 15, lasedY = 25 }
+}
+
+local function u(value)
+    return value * HUD_SCALE
+end
+
+local function cacheX(value)
+    if not STATIC_MODE then return value end
+    return value * 1024 / HUDResX
+end
+
+local function cacheY(value)
+    if not STATIC_MODE then return value end
+    return value * 1024 / HUDResY
+end
+
+updateInputs(
+    "Pod:wirelink Cam:wirelink " ..
+    "Base:entity RangerProp:entity Fuel CurrentRounds " ..
+    "LeadPos:vector TargetPos:vector Distance Drop Fuze GunnersView " ..
+    "TankName:STRING UnitName:STRING SpeedConversion " ..
+    "GunDisplay FCSDisplay " ..
+    "Gun1:ENTITY Gun1Name:STRING Gun2:ENTITY Gun2Name:STRING " ..
+    "Gun3:ENTITY Gun3Name:STRING Gun4:ENTITY Gun4Name:STRING " ..
+    "Entity1:ENTITY Entity1Name:STRING Entity2:ENTITY Entity2Name:STRING " ..
+    "Entity3:ENTITY Entity3Name:STRING Entity4:ENTITY Entity4Name:STRING " ..
+    "Entity5:ENTITY Entity5Name:STRING Entity6:ENTITY Entity6Name:STRING " ..
+    "Entity7:ENTITY Entity7Name:STRING Entity8:ENTITY Entity8Name:STRING"
+)
+unnetworkInputs(true)
+
+local GunDetails = {}
+local CriticalDetails = {}
+local LastReady
+
+local sendSnapshot
+local refreshDetailCache
+local drawHud
+local drawTankPanel
+local drawCompass
+local drawFcsPanel
+local drawGunPanel
+local drawReticle
+local drawNormalCrosshair
+local drawGunnerCrosshair
+
+if SERVER then
+    timer.create(PREF .. "details", DETAIL_RATE, 0, function()
+        refreshDetailCache()
+    end)
+
+    timer.create(PREF .. "snapshot", SNAPSHOT_RATE, 0, function()
+        sendSnapshot()
+    end)
+end
 
 if CLIENT then
-    enableHud(O, true)
-    
-    local BASE_H = 1080
+    HUDResX, HUDResY = render.getResolution()
 
-    local FONT_MAIN = render.createFont("Default", math.max(1, math.floor(20 * scale + 0.5)), 1600, nil, nil, nil, true)
-    local COL_MAIN = Color(255, 255, 255, 255)
-    local COL_OUTLINE = Color(0, 0, 0, 255)
-    local COL_BG = Color(0, 0, 0, 155)
-    local RT_CENTER = initRT("CENTER")
-    local RT_VEHICLE_INFO = initRT("VEHICLE INFO")
-    local RT_WEAPON_INFO = initRT("WEAPON INFO")
+    if O == nil or not isValid(O) then return end
+
+    if P ~= O then
+        hook.add("drawhud", PREF .. "notOwner", function()
+            local resx, resy = HUDResX, HUDResY
+            render.setColor(COL_RED)
+            render.drawSimpleText(
+                resx * 0.5, resy * 0.5 - 25,
+                "DRAWING FOR THIS CHIP HAS DISABLED FOR NON-OWNERS",
+                TEXT_ALIGN.CENTER, TEXT_ALIGN.CENTER
+            )
+        end)
+        return
+    end
+
+    local FONT_12 = render.createFont("Helvetica", 12, 500, true, nil, nil, false)
+    local FONT_20 = render.createFont("Helvetica", 20, 600, true, nil, nil, false)
+    local FONT_22 = render.createFont("Helvetica", 22, 600, true, nil, nil, false)
+    local FONT_25 = render.createFont("Helvetica", 25, 600, true, nil, nil, false)
+    local FONT_40 = render.createFont("Helvetica", 40, 600, true, nil, nil, false)
+    MAT_GPS = render.createMaterial("egpextras/textures/tank/sights/gps/reticle_day.png")
+    MAT_BORDER = render.createMaterial("egpextras/textures/tank/overlays/border_rectangular02.png")
+    render.createRenderTarget(STATIC_RT)
+
+    local State = {
+        active = false,
+        ready = false,
+        lased = false,
+        gunnersView = false,
+        speed = 0,
+        fuel = 0,
+        heading = 90,
+        drop = 0,
+        fuze = 0,
+        reloadTime = 0,
+        reloadProgress = 1,
+        ammoType = "",
+        ammoRounds = 0,
+        ammoMags = 0,
+        ammoTotal = 0,
+        reticlePos = Vector(),
+        tankName = DEFAULT_TANK_NAME,
+        unitName = DEFAULT_UNIT_NAME,
+        mainGunName = DEFAULT_GUN_NAMES[1],
+        gunDisplay = true,
+        fcsDisplay = true,
+        gunCount = 0,
+        guns = {},
+        criticals = {}
+    }
+
+    for i = 1, MAX_SECONDARY_GUNS do
+        State.guns[i] = { name = DEFAULT_GUN_NAMES[i + 1] or "GUN", ammo = 0, ready = false }
+    end
+
+    for i = 1, MAX_ENTITY_INPUTS do
+        State.criticals[i] = { name = DEFAULT_ENTITY_NAMES[i] or "", health = 1, valid = false }
+    end
+
+    net.receive(NET_SNAPSHOT, function()
+        State.active = net.readBool()
+        State.ready = net.readBool()
+        State.lased = net.readBool()
+        State.gunnersView = net.readBool()
+        State.speed = net.readFloat()
+        State.fuel = net.readFloat()
+        State.heading = net.readFloat()
+        State.drop = net.readFloat()
+        State.fuze = net.readFloat()
+        State.reloadTime = net.readFloat()
+        State.reloadProgress = net.readFloat()
+        State.ammoRounds = net.readInt(16)
+        State.ammoMags = net.readInt(16)
+        State.ammoTotal = net.readInt(24)
+        State.ammoType = net.readString()
+        State.reticlePos = net.readVector()
+        State.tankName = net.readString()
+        State.unitName = net.readString()
+        State.mainGunName = net.readString()
+        State.gunDisplay = net.readBool()
+        State.fcsDisplay = net.readBool()
+
+        local gunCount = net.readUInt(4)
+        State.gunCount = gunCount
+        for i = 1, MAX_SECONDARY_GUNS do
+            local gun = State.guns[i]
+            if i <= gunCount then
+                gun.name = net.readString()
+                gun.ammo = net.readInt(24)
+                gun.ready = net.readBool()
+            else
+                gun.name = DEFAULT_GUN_NAMES[i + 1] or "GUN"
+                gun.ammo = 0
+                gun.ready = false
+            end
+        end
+
+        local criticalCount = net.readUInt(4)
+        for i = 1, MAX_ENTITY_INPUTS do
+            local critical = State.criticals[i]
+            if i <= criticalCount then
+                critical.name = net.readString()
+                critical.health = net.readFloat()
+                critical.valid = net.readBool()
+            else
+                critical.name = DEFAULT_ENTITY_NAMES[i] or ""
+                critical.health = 1
+                critical.valid = false
+            end
+        end
+        StaticDirty = true
+    end)
+
+    hook.add("renderoffscreen", PREF .. "static", function()
+        if not StaticDirty then return end
+
+        render.selectRenderTarget(STATIC_RT)
+        render.clear(Color(0, 0, 0, 0))
+        local oldScale = HUD_SCALE
+        HUD_SCALE = HUDResY / 1080
+        STATIC_MODE = true
+        drawStaticPanels(State, HUDResX, HUDResY)
+        STATIC_MODE = false
+        HUD_SCALE = oldScale
+        render.selectRenderTarget(nil)
+        StaticDirty = false
+    end)
 
     hook.add("drawhud", PREF .. "draw", function()
-        local resx, resy = render.getResolution()
-        local scale = resy / BASE_H
-        local rtDivisor = 2 / scale
-        
-        font(FONT_MAIN)
-        color(COL_WHITE)
-        drawCenterRT(resx * 0.5, resy * 0.5, RT_CENTER, rtDivisor)
-        drawCenterRT(185 * scale, 85 * scale, RT_VEHICLE_INFO, rtDivisor)
-        drawCenterRT(resx - 185 * scale, 85 * scale, RT_WEAPON_INFO, rtDivisor)
+        drawHud(State, FONT_12, FONT_20, FONT_22, FONT_25, FONT_40)
+    end)
+end
 
-        font(fontMain)
-        simpleText(20 * scale, 20 * scale, VEHICLE_NAME, TEXT_ALIGN.LEFT, TEXT_ALIGN.CENTER)
+function writeSnapshot(active, ready, drop, fuze, gunnersView, speed, fuel, heading,
+    reloadTime, reloadProgress, magRounds, ammoMags, ammoTotal, ammoType, reticlePos, settings, gunCount)
+    if net.getBytesLeft and net.getBytesLeft() < SNAPSHOT_BUDGET_BYTES then return end
+
+    net.start(NET_SNAPSHOT)
+    net.writeBool(active)
+    net.writeBool(ready)
+    net.writeBool(drop > 0)
+    net.writeBool(gunnersView)
+    net.writeFloat(speed)
+    net.writeFloat(fuel)
+    net.writeFloat(heading)
+    net.writeFloat(drop)
+    net.writeFloat(fuze)
+    net.writeFloat(reloadTime)
+    net.writeFloat(reloadProgress)
+    net.writeInt(magRounds, 16)
+    net.writeInt(ammoMags, 16)
+    net.writeInt(ammoTotal, 24)
+    -- sftool-allow: NET_DYNAMIC_WRITE_UNGUARDED capped and budget-checked
+    net.writeString(boundedText(_upper(ammoType)))
+    net.writeVector(reticlePos)
+    -- sftool-allow: NET_DYNAMIC_WRITE_UNGUARDED capped and budget-checked
+    net.writeString(boundedText(settings.tankName))
+    -- sftool-allow: NET_DYNAMIC_WRITE_UNGUARDED capped and budget-checked
+    net.writeString(boundedText(settings.unitName))
+    -- sftool-allow: NET_DYNAMIC_WRITE_UNGUARDED capped and budget-checked
+    net.writeString(boundedText(settings.mainGunName))
+    net.writeBool(settings.gunDisplay)
+    net.writeBool(settings.fcsDisplay)
+    net.writeUInt(gunCount, 4)
+
+    for i = 1, gunCount do
+        local detail = GunDetails[i] or emptyGunDetail(i)
+        -- sftool-allow: NET_DYNAMIC_WRITE_UNGUARDED capped and budget-checked
+        net.writeString(boundedText(detail.name)) -- sftool-allow: NET_WRITE_IN_LOOP capped gun list
+        net.writeInt(detail.ammo, 24)
+        net.writeBool(detail.ready)
+    end
+
+    net.writeUInt(MAX_ENTITY_INPUTS, 4)
+    for i = 1, MAX_ENTITY_INPUTS do
+        local detail = CriticalDetails[i] or emptyCriticalDetail(i)
+        -- sftool-allow: NET_DYNAMIC_WRITE_UNGUARDED capped and budget-checked
+        net.writeString(boundedText(detail.name)) -- sftool-allow: NET_WRITE_IN_LOOP capped entity list
+        net.writeFloat(detail.health)
+        net.writeBool(detail.valid)
+    end
+
+    net.send(O, true)
+end
+
+function sendSnapshot()
+    if not usableEntity(O) then return end
+
+    if #GunDetails == 0 and #CriticalDetails == 0 then
+        refreshDetailCache(true)
+    end
+
+    local settings = readSettings()
+    local mainGun = entityInput("Gun1")
+    local rangerProp = entityInput("RangerProp")
+    local baseInput = entityInput("Base")
+    local ranger = rangerProp or mainGun or baseInput or SELF
+    local base = baseInput or ranger
+    local camAng = asAngle(wireRead(Cam, "CamAng", nil), base:getAngles())
+    local active = asNumber(wireRead(Pod, "Active", 1), 1) ~= 0
+    local drop = asNumber(Drop, 0)
+    local fuze = asNumber(Fuze, 0)
+    local ready = acfReady(mainGun)
+    local reloadTime = acfNumber(mainGun, "acfReloadTime", 0)
+    local reloadProgress = clamp(acfNumber(mainGun, "acfReloadProgress", ready and 1 or 0), 0, 1)
+    local ammoCount = _max(0, _round(acfNumber(mainGun, "acfAmmoCount", 0)))
+    local magSize = _max(1, _round(acfNumber(mainGun, "acfMagSize", 1)))
+    local magRounds = _max(0, _round(acfNumber(mainGun, "acfMagRounds", asNumber(CurrentRounds, 0))))
+    local ammoMags = _ceil(ammoCount / magSize)
+    local ammoTotal = _max(0, _round(acfNumber(mainGun, "acfTotalAmmoCount", ammoCount)))
+    local ammoType = acfString(mainGun, "acfAmmoType", "")
+    local speed = 0
+
+    if usableEntity(base) then
+        speed = _round(base:getVelocity():getLength() * settings.speedConversion)
+    end
+
+    if LastReady ~= nil and LastReady ~= ready and ready and reloadTime > 2 and usableEntity(mainGun) then
+        pcall(function()
+            mainGun:emitSound("acf_extra/vehiclefx/horn/backupbeep.wav", 50)
+        end)
+    end
+    LastReady = ready
+
+    local gunCount = math.min(countValidGunDetails(), MAX_GUN_INPUTS)
+    local heading = normalHeading(camAng[2] - 90)
+    writeSnapshot(active, ready, drop, fuze, asNumber(GunnersView, 0) ~= 0, speed,
+        asNumber(Fuel, 0), heading, reloadTime, reloadProgress,
+        magRounds, ammoMags, ammoTotal, ammoType, reticleWorldPos(ranger, drop, asNumber(Distance, 0)),
+        settings, gunCount)
+end
+
+function refreshDetailCache()
+    local gunWrite = 0
+    for i = 2, MAX_GUN_INPUTS do
+        local ent = entityInput("Gun" .. i)
+        if usableEntity(ent) then
+            gunWrite = gunWrite + 1
+            GunDetails[gunWrite] = {
+                name = gunDisplayName(i, ent),
+                ammo = _max(0, _round(acfNumber(ent, "acfTotalAmmoCount", acfNumber(ent, "acfAmmoCount", 0)))),
+                ready = acfReady(ent),
+                valid = true
+            }
+        end
+    end
+    for i = gunWrite + 1, MAX_SECONDARY_GUNS do
+        GunDetails[i] = emptyGunDetail(i)
+    end
+
+    for i = 1, MAX_ENTITY_INPUTS do
+        local ent = entityInput("Entity" .. i)
+        if usableEntity(ent) then
+            CriticalDetails[i] = {
+                name = entityDisplayName(i),
+                health = clamp(acfHealthFraction(ent), 0, 1),
+                valid = true
+            }
+        else
+            CriticalDetails[i] = emptyCriticalDetail(i)
+        end
+    end
+end
+
+function drawHud(state, font12, font20, font22, font25, font40)
+    if not state.active then return end
+
+    local now = timer_curtime()
+    if now >= NextResolutionRefresh then
+        HUDResX, HUDResY = render.getResolution()
+        NextResolutionRefresh = now + 1
+        StaticDirty = true
+    end
+
+    local resx, resy = HUDResX, HUDResY
+    HUD_SCALE = resy / 1080
+
+    render.setColor(COL_MAIN)
+    render.setRenderTargetTexture(STATIC_RT)
+    render.drawTexturedRect(0, 0, resx, resy)
+    render.setRenderTargetTexture(nil)
+
+    drawTankPanel(state, font20, font22)
+    drawCompass(state, font20, font25, resx, resy)
+    if state.fcsDisplay then drawFcsPanel(state, font20, resx) end
+    if state.gunDisplay then drawGunPanel(state, font20, font40, resx) end
+    drawReticle(state, font12, resx, resy)
+
+    color(COL_OUTLINE)
+    circle(resx * 0.5, resy * 0.5, u(21), u(3))
+    color(COL_MAIN)
+    circle(resx * 0.5, resy * 0.5, u(20), u(1))
+end
+
+function drawTankPanel(state, font20, font22)
+    font(font20)
+    outlinedText(u(60), u(HUD_LAYOUT.tank.titleY), state.tankName,
+        TEXT_ALIGN.LEFT, TEXT_ALIGN.CENTER, COL_MAIN)
+    local speedText = _round(state.speed) .. " " .. state.unitName
+    outlinedText(u(HUD_LAYOUT.tank.speedX), u(HUD_LAYOUT.tank.speedY), speedText,
+        TEXT_ALIGN.LEFT, TEXT_ALIGN.CENTER, COL_MAIN)
+    local fuelText = _round(state.fuel) .. " L"
+    outlinedText(u(HUD_LAYOUT.tank.speedX), u(HUD_LAYOUT.tank.fuelY), fuelText,
+        TEXT_ALIGN.LEFT, TEXT_ALIGN.CENTER, COL_MAIN)
+
+    font(font22)
+    for i = 1, MAX_ENTITY_INPUTS do
+        local critical = state.criticals[i]
+        if critical.valid then
+            local row = i > 4 and 1 or 0
+            local col = (i - 1) % 4
+            local x = HUD_LAYOUT.criticals.x + col * 65
+            local y = HUD_LAYOUT.criticals.y + row * 38
+            local health = _round(critical.health * 255)
+            COL_CRITICAL.g = health
+            COL_CRITICAL.b = health
+            color(COL_CRITICAL)
+            centerRect(u(x), u(y), u(65 * 0.9), u(35 * 0.9))
+            color(COL_DARK_TEXT)
+            simpleText(u(x), u(y), critical.name, TEXT_ALIGN.CENTER, TEXT_ALIGN.CENTER)
+        end
+    end
+end
+
+function drawCompass(state, font20, font25, resx, resy)
+    local x = resx * 0.5 + u(HUD_LAYOUT.compass.x)
+    local y = resy + u(HUD_LAYOUT.compass.y)
+    local heading = clientHeading(state.heading)
+
+    font(font25)
+    local headingText = _round(heading) .. ""
+    outlinedText(x, resy + u(HUD_LAYOUT.compass.headingY), headingText,
+        TEXT_ALIGN.CENTER, TEXT_ALIGN.CENTER, COL_MAIN)
+
+    font(font20)
+    drawCompassMark(x, y, 180 + heading, "S")
+    drawCompassMark(x, y, 180 + heading - 90, "W")
+    drawCompassMark(x, y, 180 + heading - 180, "N")
+    drawCompassMark(x, y, 180 + heading - 270, "E")
+end
+
+function drawFcsPanel(state, font20, resx)
+    local x = resx + u(HUD_LAYOUT.fcs.x)
+    local y = u(HUD_LAYOUT.fcs.y)
+
+    font(font20)
+    outlinedText(x, y - u(15), "FCS", TEXT_ALIGN.CENTER, TEXT_ALIGN.CENTER, COL_MAIN)
+    if state.drop == 0 then
+        outlinedText(x, y + u(10), "- - - -", TEXT_ALIGN.CENTER, TEXT_ALIGN.CENTER, COL_MAIN)
+        outlinedText(x, y + u(35), "- -", TEXT_ALIGN.CENTER, TEXT_ALIGN.CENTER, COL_MAIN)
+        return
+    end
+
+    outlinedText(x, y + u(10), _round(state.drop) .. "", TEXT_ALIGN.CENTER, TEXT_ALIGN.CENTER, COL_MAIN)
+    local fuzeText = _format("%.1fs", roundTo(state.fuze, 0.1))
+    outlinedText(x, y + u(35), fuzeText, TEXT_ALIGN.CENTER, TEXT_ALIGN.CENTER, COL_MAIN)
+end
+
+function drawGunPanel(state, font20, font40, resx)
+    local readyColor = state.ready and COL_MAIN or COL_RED
+    local panelX = resx + u(HUD_LAYOUT.gun.x)
+
+    for i = 0, 4 do
+        color(readyColor)
+        centerRect(resx - u(410) + u(i * 80), u(HUD_LAYOUT.gun.barY), u(75), u(5))
+    end
+
+    if not state.ready then
+        local progress = state.reloadTime > 2 and clamp(state.reloadProgress, 0, 1) or 0
+        local width = _max(0, 400 - 400 * progress)
+        if width > 0 then
+            color(readyColor)
+            centerRect(panelX - u(200 * progress), u(HUD_LAYOUT.gun.barY), u(width), u(5))
+        end
+    end
+
+    font(font20)
+    outlinedText(resx - u(60), u(HUD_LAYOUT.gun.y), state.mainGunName, TEXT_ALIGN.RIGHT, TEXT_ALIGN.CENTER, readyColor)
+    outlinedText(resx - u(430), u(115), state.ammoType, TEXT_ALIGN.LEFT, TEXT_ALIGN.BOTTOM, readyColor)
+    outlinedText(resx - u(95), u(115), "/ " .. state.ammoMags, TEXT_ALIGN.LEFT, TEXT_ALIGN.BOTTOM, readyColor)
+
+    font(font40)
+    outlinedText(resx - u(110), u(120), state.ammoRounds .. "", TEXT_ALIGN.RIGHT, TEXT_ALIGN.BOTTOM, readyColor)
+
+    font(font20)
+    for i = 1, math.min(state.gunCount, MAX_GUN_INPUTS) do
+        local gun = state.guns[i]
+        local y = HUD_LAYOUT.gun.detailY + (i - 1) * 35
+        local textColor = gun.ready and COL_MAIN or COL_RED
+
+        color(COL_BG)
+        centerRect(panelX, u(y), u(400), u(30))
+        color(textColor)
+        simpleText(resx - u(445), u(y), gun.name, TEXT_ALIGN.LEFT, TEXT_ALIGN.CENTER)
+        simpleText(resx - u(55), u(y), gun.ammo .. "", TEXT_ALIGN.RIGHT, TEXT_ALIGN.CENTER)
+    end
+end
+
+function drawStaticPanels(state, resx, resy)
+    color(COL_BG)
+    centerRect(cacheX(u(HUD_LAYOUT.tank.x)), cacheY(u(100)), cacheX(u(400)), cacheY(u(150)))
+    centerRect(cacheX(u(HUD_LAYOUT.tank.x)), cacheY(u(HUD_LAYOUT.tank.titleY)),
+        cacheX(u(400)), cacheY(u(30)))
+    centerRect(cacheX(u(HUD_LAYOUT.tank.x)), cacheY(u(160)), cacheX(u(400)), cacheY(u(30)))
+    color(COL_MAIN)
+    centerRect(cacheX(u(HUD_LAYOUT.tank.x)), cacheY(u(55)), cacheX(u(400)), cacheY(u(5)))
+
+    local compassX = cacheX(resx * 0.5 + u(HUD_LAYOUT.compass.x))
+    local compassY = cacheY(resy + u(HUD_LAYOUT.compass.y))
+    color(COL_BG_SOFT)
+    filledCircle(compassX, compassY, cacheY(u(67)))
+    filledCircle(compassX, compassY, cacheY(u(65)))
+
+    if state.fcsDisplay then
+        local fcsX = cacheX(resx + u(HUD_LAYOUT.fcs.x))
+        local fcsY = cacheY(u(HUD_LAYOUT.fcs.y))
+        color(COL_BG)
+        centerRect(fcsX, fcsY + cacheY(u(10)), cacheX(u(100)), cacheY(u(75)))
+        centerRect(fcsX, fcsY - cacheY(u(15)), cacheX(u(100)), cacheY(u(25)))
+    end
+
+    if state.gunDisplay then
+        local gunX = cacheX(resx + u(HUD_LAYOUT.gun.x))
+        color(COL_BG)
+        centerRect(gunX, cacheY(u(HUD_LAYOUT.gun.mainY)), cacheX(u(400)), cacheY(u(65)))
+        centerRect(gunX, cacheY(u(HUD_LAYOUT.gun.y)), cacheX(u(400)), cacheY(u(25)))
+        for i = 0, 5 do
+            local width = (i == 0 or i == 5) and 2.5 or 5
+            local barX = resx - u(449) + u(i * 79.5)
+            centerRect(cacheX(barX), cacheY(u(HUD_LAYOUT.gun.barY)),
+                cacheX(u(width)), cacheY(u(5)))
+        end
+    end
+
+    color(COL_OUTLINE)
+    circle(cacheX(resx * 0.5), cacheY(resy * 0.5), cacheY(u(21)), cacheY(u(3)))
+    color(COL_MAIN)
+    circle(cacheX(resx * 0.5), cacheY(resy * 0.5), cacheY(u(20)), cacheY(u(1)))
+end
+
+function drawReticle(state, font12, resx, resy)
+    local coords = state.reticlePos:toScreen()
+    if not coords or not coords.visible then return end
+
+    if state.gunnersView then
+        drawGunnerCrosshair(coords.x, coords.y, state.ready, resx, resy)
+    else
+        drawNormalCrosshair(coords.x, coords.y, state.ready)
+    end
+
+    if state.lased and state.fcsDisplay then
+        font(font12)
+        outlinedText(coords.x, coords.y + u(HUD_LAYOUT.reticle.lasedY), "Lased",
+            TEXT_ALIGN.CENTER, TEXT_ALIGN.CENTER, COL_MAIN)
+    end
+end
+
+function drawNormalCrosshair(x, y, ready)
+    color(COL_OUTLINE)
+    centerRect(x, y + u(7.5), u(3), u(6))
+    centerRect(x, y - u(7.5), u(3), u(6))
+    centerRect(x + u(10), y, u(11), u(3))
+    centerRect(x - u(10), y, u(11), u(3))
+
+    color(COL_MAIN)
+    centerRect(x, y + u(7.5), u(2.5), u(5))
+    centerRect(x, y - u(7.5), u(2), u(5))
+    centerRect(x + u(10), y, u(10), u(2))
+    centerRect(x - u(10), y, u(10), u(2))
+
+    if ready then
+        color(COL_MAIN)
+        centerRectOutline(x + u(HUD_LAYOUT.reticle.readyX), y + u(HUD_LAYOUT.reticle.readyY), u(10), u(10), u(1))
+    end
+end
+
+function drawGunnerCrosshair(x, y, ready, resx, resy)
+    if MAT_GPS then
+        render.setColor(COL_RED)
+        render.setMaterial(MAT_GPS)
+        render.drawTexturedRect(x - u(300), y - u(300), u(600), u(600))
+    end
+
+    if MAT_BORDER then
+        render.setColor(COL_MAIN)
+        render.setMaterial(MAT_BORDER)
+        render.drawTexturedRect(0, 0, resx, resy)
+    else
+        color(COL_RED)
+        centerRectOutline(resx * 0.5, resy * 0.5, resx - u(8), resy - u(8), u(2))
+    end
+
+    render.setMaterial(nil)
+
+    if ready then
+        color(COL_RED)
+        centerRectOutline(x, y + u(105), u(40), u(40), u(2))
+    end
+end
+
+function drawCompassMark(x, y, angle, label)
+    local rad = math.rad(angle)
+    local lx = x + math.sin(rad) * u(75)
+    local ly = y - math.cos(rad) * u(75)
+    local dx = x + math.sin(rad) * u(55)
+    local dy = y - math.cos(rad) * u(55)
+
+    color(COL_MAIN)
+    filledCircle(dx, dy, u(3))
+    outlinedText(lx, ly, label, TEXT_ALIGN.CENTER, TEXT_ALIGN.CENTER, COL_MAIN)
+end
+
+function outlinedText(x, y, textValue, alignX, alignY, mainColor)
+    color(COL_OUTLINE)
+    simpleText(x + u(1), y - u(1), textValue, alignX, alignY)
+    color(mainColor)
+    simpleText(x, y, textValue, alignX, alignY)
+end
+
+function readSettings()
+    local speedConversion = settingNumber("SpeedConversion", DEFAULT_SPEED_CONVERSION)
+    if speedConversion <= 0 then speedConversion = DEFAULT_SPEED_CONVERSION end
+
+    return {
+        tankName = settingString("TankName", DEFAULT_TANK_NAME),
+        unitName = _upper(settingString("UnitName", DEFAULT_UNIT_NAME)),
+        mainGunName = gunDisplayName(1, entityInput("Gun1")),
+        speedConversion = speedConversion,
+        gunDisplay = settingBool("GunDisplay", true),
+        fcsDisplay = settingBool("FCSDisplay", true)
+    }
+end
+
+function entityInput(name)
+    if not inputWired(name) then return nil end
+    local value = inputValue(name)
+    if usableEntity(value) then return value end
+    return nil
+end
+
+function inputValue(name)
+    local input = Inputs and Inputs[name]
+    if input then return input:get() end
+    if InputValues then return InputValues[name] end
+    return nil
+end
+
+function inputWired(name)
+    local input = Inputs and Inputs[name]
+    if not input then return false end
+    return input:isValid() == true
+end
+
+function settingString(name, fallback)
+    if not inputWired(name) then return fallback end
+    local value = inputValue(name)
+    if type(value) == "string" and value ~= "" then return value end
+    return fallback
+end
+
+function settingNumber(name, fallback)
+    if not inputWired(name) then return fallback end
+    local value = inputValue(name)
+    if type(value) == "number" then return value end
+    return fallback
+end
+
+function settingBool(name, fallback)
+    if not inputWired(name) then return fallback end
+    return asNumber(inputValue(name), fallback and 1 or 0) ~= 0
+end
+
+function reticleWorldPos(ranger, drop, distance)
+    if not usableEntity(ranger) then return SELF:getPos() end
+
+    local origin = safeObbCenter(ranger)
+    local forward = ranger:getForward()
+    local up = ranger:getUp()
+
+    if drop > 0 then
+        local pos = origin + forward * distance - up * drop
+        if pos:isInWorld() then return pos end
+    end
+
+    return origin + forward * RETICLE_FAR_DISTANCE
+end
+
+function safeObbCenter(ent)
+    if not usableEntity(ent) then return SELF:getPos() end
+    local ok, pos = pcall(function()
+        return ent:obbCenterW()
     end)
-    
-    hook.add("renderoffscreen", PREF .. "static", function()
-        local x, y = 512, 512
-        local centerScale = 1024 / 512
-        local panelScale = 1024 / 512
-        
-        selectClearRT(RT_CENTER)
-            color(COL_OUTLINE)
-            circle(x, y, 9 * centerScale, 3 * centerScale)
-            color(COL_MAIN)
-            circle(x, y, 10 * centerScale, 1 * centerScale)
-        
-        selectClearRT(RT_VEHICLE_INFO)
-            color(COL_BG)
-            centerRect(x, y + 2.5 * panelScale, 400 * panelScale, 95 * panelScale)
-            centerRect(x - 172 * panelScale, y - 47.5 * panelScale, 2 * panelScale, 5 * panelScale)
-            centerRect(x + 172 * panelScale, y - 47.5 * panelScale, 2 * panelScale, 5 * panelScale)
-            centerRect(x, y - 62.5 * panelScale, 400 * panelScale, 25 * panelScale)
-            centerRect(x, y + 62.5 * panelScale, 400 * panelScale, 25 * panelScale)
-            
-        selectClearRT(RT_WEAPON_INFO)
-            color(COL_BG)
-            centerRect(x, y + 2.5 * panelScale, 400 * panelScale, 95 * panelScale)
-            centerRect(x - 172 * panelScale, y - 47.5 * panelScale, 2 * panelScale, 5 * panelScale)
-            centerRect(x + 172 * panelScale, y - 47.5 * panelScale, 2 * panelScale, 5 * panelScale)
-            centerRect(x, y - 62.5 * panelScale, 400 * panelScale, 25 * panelScale)
-            centerRect(x, y + 62.5 * panelScale, 400 * panelScale, 25 * panelScale)
-          
-    hook.remove("renderoffscreen", PREF .. "static")
+    if ok and pos then return pos end
+    return ent:getPos()
+end
+
+function wireRead(wl, key, fallback)
+    if not wl then return fallback end
+
+    local validOk, valid = pcall(function()
+        return wl:isValid()
     end)
+    if not validOk or not valid then return fallback end
+
+    local ok, value = pcall(function()
+        return wl[key]
+    end)
+    if ok and value ~= nil then return value end
+    return fallback
+end
+
+function asNumber(value, fallback)
+    if type(value) == "number" then return value end
+    return fallback
+end
+
+function asAngle(value, fallback)
+    if value == nil then return fallback end
+    local ok = pcall(function()
+        local _ = value[2]
+    end)
+    if ok then return value end
+    return fallback
+end
+
+function usableEntity(ent)
+    return ent ~= nil and isValid(ent)
+end
+
+function acfReady(ent)
+    if not usableEntity(ent) then return false end
+    local ok, value = pcall(function()
+        return ent:acfReady()
+    end)
+    return ok and (value == true or value == 1)
+end
+
+function acfNumber(ent, method, fallback)
+    if not usableEntity(ent) then return fallback end
+    local ok, value = pcall(function()
+        return ent[method](ent)
+    end)
+    if ok and type(value) == "number" then return value end
+    return fallback
+end
+
+function acfString(ent, method, fallback)
+    if not usableEntity(ent) then return fallback end
+    local ok, value = pcall(function()
+        return ent[method](ent)
+    end)
+    if ok and type(value) == "string" then return value end
+    return fallback
+end
+
+function acfHealthFraction(ent)
+    local maxHealth = acfNumber(ent, "acfPropHealthMax", 0)
+    if maxHealth <= 0 then return 1 end
+    return acfNumber(ent, "acfPropHealth", maxHealth) / maxHealth
+end
+
+function gunDisplayName(index, ent)
+    local name = settingString("Gun" .. index .. "Name", DEFAULT_GUN_NAMES[index] or "")
+    if name and name ~= "" then return name end
+    return _upper(acfString(ent, "acfName", "GUN"))
+end
+
+function entityDisplayName(index)
+    return settingString("Entity" .. index .. "Name", DEFAULT_ENTITY_NAMES[index] or "")
+end
+
+function countValidGunDetails()
+    local count = 0
+    for i = 1, MAX_SECONDARY_GUNS do
+        local detail = GunDetails[i]
+        if detail and detail.valid then count = count + 1 end
+    end
+    return count
+end
+
+function emptyGunDetail(index)
+    return {
+        name = DEFAULT_GUN_NAMES[index + 1] or "GUN",
+        ammo = 0,
+        ready = false,
+        valid = false
+    }
+end
+
+function emptyCriticalDetail(index)
+    return {
+        name = DEFAULT_ENTITY_NAMES[index] or "",
+        health = 1,
+        valid = false
+    }
+end
+
+function normalHeading(value)
+    value = asNumber(value, 0) % 360
+    if value < 0 then value = value + 360 end
+    return value
+end
+
+function clientHeading(fallback)
+    return normalHeading(fallback)
+end
+
+function clamp(value, low, high)
+    return _min(_max(value, low), high)
+end
+
+function roundTo(value, increment)
+    increment = increment or 1
+    return _floor(value / increment + 0.5) * increment
 end

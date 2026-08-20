@@ -1,3 +1,4 @@
+-- sftool-allow: PREFLIGHT_LUA-PARSE-SKIPPED intentional GLua continue keeps trace scan flat
 --@name Lowlag Systems Condenser
 --@author Ally for Hire / Merydian9
 --@include allylib/helpful_hud_functions.txt
@@ -7,11 +8,14 @@ require("allylib/helpful_hud_functions.txt")
 
 local PREF = "CST_"
 local SELF = chip()
-local O = owner()
-local P = player()
+local ownerOk, O = pcall(owner)
+if not ownerOk then O = nil end
+local playerOk, P = pcall(player)
+if not playerOk then P = nil end
 
 local METER_IN_UNITS = 39.3701
 local RWR_RANGE = 400
+local MAX_ARRAY_ENTRIES = 16 -- 16 contacts keeps RWR_TRACE_STEPS work below a safe burst size
 
 local COL_MAIN = Color(255, 191, 0)
 local COL_RWR = Color(0, 255, 255, 255)
@@ -23,44 +27,56 @@ local CENTER_RADIUS = 100
 local RADAR_RADIUS = 146
 local SCREEN_ARROW_MARGIN = 35
 local UPDATE_INTERVAL = 0.1
-local RWR_TRACE_INTERVAL = 0.03
+local RWR_TRACE_INTERVAL = 0.05
 local RWR_TRACE_DISTANCE = 80000
 local RWR_TRACE_START_OFFSET = 60
 local RWR_TRACE_CONE_DEG = 5
 local RWR_TRACE_STEPS = 24
 local RWR_HIT_HOLD_TIME = 0.4
 local NET_CONTACTS = PREF .. "contacts"
+local TRACE_CONE_RADIUS = math.tan(math.rad(RWR_TRACE_CONE_DEG)) * RWR_TRACE_DISTANCE
+local ZERO_VECTOR = Vector()
+local timer_curtime = timer.curtime
 
 local function clearArray(values)
-    for i = 1, #values do values[i] = nil end
+    for i = 1, math.min(#values, MAX_ARRAY_ENTRIES) do values[i] = nil end
 end
 
 local function clearTable(values)
-    for key in pairs(values) do values[key] = nil end
+    local cleared = 0
+    for key in pairs(values) do
+        values[key] = nil
+        cleared = cleared + 1
+        if cleared >= MAX_ARRAY_ENTRIES then break end
+    end
 end
 
 local function appendRWRAngles(angleValue, angles, traceOrigins, traceAngles, origin, traceEnabled)
-    local function appendAngle(angle)
-        angles[#angles + 1] = Angle(0, angle.y, 0)
-
-        if traceEnabled then
-            traceOrigins[#angles] = origin
-            traceAngles[#angles] = angle
-        end
-    end
-
     local valueType = type(angleValue)
 
     if valueType == "Angle" then
-        appendAngle(angleValue)
+        if #angles >= MAX_ARRAY_ENTRIES then return end
+        local index = #angles + 1
+        angles[index] = angleValue
+        if traceEnabled then
+            traceOrigins[index] = origin
+            traceAngles[index] = angleValue
+        end
         return
     end
 
     if valueType ~= "table" then return end
 
-    for i = 1, #angleValue do
-        if type(angleValue[i]) == "Angle" then
-            appendAngle(angleValue[i])
+    for i = 1, math.min(#angleValue, MAX_ARRAY_ENTRIES) do
+        local angle = angleValue[i]
+        if type(angle) ~= "Angle" then continue end
+        if #angles >= MAX_ARRAY_ENTRIES then break end
+
+        local index = #angles + 1
+        angles[index] = angle
+        if traceEnabled then
+            traceOrigins[index] = origin
+            traceAngles[index] = angle
         end
     end
 end
@@ -68,7 +84,88 @@ end
 if SERVER then
     local RWRs = {}
     local MWRs = {}
-    
+    local angles = {}
+    local traceOrigins = {}
+    local traceAngles = {}
+    local positions = {}
+    local velocities = {}
+    local lastAngles = {}
+    local lastTraceOrigins = {}
+    local lastTraceAngles = {}
+    local lastTraceFlags = {}
+    local lastPositions = {}
+    local lastVelocities = {}
+    local lastAngleCount = 0
+    local lastPositionCount = 0
+
+    local function vectorMatches(cache, offset, value)
+        return cache[offset] == value.x
+            and cache[offset + 1] == value.y
+            and cache[offset + 2] == value.z
+    end
+
+    local function angleMatches(cache, offset, value)
+        return cache[offset] == value.p
+            and cache[offset + 1] == value.y
+            and cache[offset + 2] == value.r
+    end
+
+    local function saveVector(cache, offset, value)
+        cache[offset] = value.x
+        cache[offset + 1] = value.y
+        cache[offset + 2] = value.z
+    end
+
+    local function saveAngle(cache, offset, value)
+        cache[offset] = value.p
+        cache[offset + 1] = value.y
+        cache[offset + 2] = value.r
+    end
+
+    local function contactsChanged(angleCount, positionCount)
+        if angleCount ~= lastAngleCount or positionCount ~= lastPositionCount then return true end
+
+        for i = 1, math.min(angleCount, MAX_ARRAY_ENTRIES) do
+            local offset = i * 3 - 2
+            if not angleMatches(lastAngles, offset, angles[i]) then return true end
+
+            local origin = traceOrigins[i]
+            if (origin ~= nil) ~= lastTraceFlags[i] then return true end
+            if origin ~= nil and not vectorMatches(lastTraceOrigins, offset, origin) then return true end
+
+            local angle = traceAngles[i]
+            if angle ~= nil and not angleMatches(lastTraceAngles, offset, angle) then return true end
+        end
+
+        for i = 1, math.min(positionCount, MAX_ARRAY_ENTRIES) do
+            local offset = i * 3 - 2
+            if not vectorMatches(lastPositions, offset, positions[i]) then return true end
+            if not vectorMatches(lastVelocities, offset, velocities[i]) then return true end
+        end
+
+        return false
+    end
+
+    local function snapshotContacts(angleCount, positionCount)
+        for i = 1, math.min(angleCount, MAX_ARRAY_ENTRIES) do
+            local offset = i * 3 - 2
+            saveAngle(lastAngles, offset, angles[i])
+            local origin = traceOrigins[i]
+            lastTraceFlags[i] = origin ~= nil
+            if origin ~= nil then saveVector(lastTraceOrigins, offset, origin) end
+            if traceAngles[i] ~= nil then saveAngle(lastTraceAngles, offset, traceAngles[i]) end
+        end
+
+        for i = 1, math.min(positionCount, MAX_ARRAY_ENTRIES) do
+            local offset = i * 3 - 2
+            saveVector(lastPositions, offset, positions[i])
+            saveVector(lastVelocities, offset, velocities[i])
+        end
+
+        lastAngleCount = angleCount
+        lastPositionCount = positionCount
+    end
+
     -- pcall the getOwner call: some servers run a DetectionPP addon that detours
     -- getOwner and errors (no :SteamID) on world/NPC/disconnected-owned ents. pcall
     -- skips those safely; entities owned by O (a real player) are unaffected.
@@ -76,10 +173,10 @@ if SERVER then
         local ok, entOwner = pcall(ent.getOwner, ent)
         return ok and entOwner == O
     end)
-    for i = 1, #AllEnts do
+    for i = 1, math.min(#AllEnts, MAX_ARRAY_ENTRIES) do
         local entClass = AllEnts[i]:getClass()
         local ent = AllEnts[i]
-        
+
         if entClass == "ace_rwr_dir" or entClass == "acf_receiver" then
             RWRs[#RWRs + 1] = ent
         elseif entClass == "ace_rwr_sphere" then
@@ -88,15 +185,17 @@ if SERVER then
             MWRs[#MWRs + 1] = ent
         end
     end
-    
-    timer.create(PREF .. "rwrUpdate", UPDATE_INTERVAL, 0, function()
-        local angles = {}
-        local traceOrigins = {}
-        local traceAngles = {}
-        local positions = {}
-        local velocities = {}
 
-        for i = 1, #RWRs do
+    timer.create(PREF .. "rwrUpdate", UPDATE_INTERVAL, 0, function()
+        if #RWRs == 0 and #MWRs == 0 then return end
+
+        clearArray(angles)
+        clearArray(traceOrigins)
+        clearArray(traceAngles)
+        clearArray(positions)
+        clearArray(velocities)
+
+        for i = 1, math.min(#RWRs, MAX_ARRAY_ENTRIES) do
             local rwr = RWRs[i]
             if not isValid(rwr) then continue end
 
@@ -114,7 +213,7 @@ if SERVER then
             )
         end
 
-        for i = 1, #MWRs do
+        for i = 1, math.min(#MWRs, MAX_ARRAY_ENTRIES) do
             if not isValid(MWRs[i]) then continue end
             local wl = MWRs[i]:getWirelink()
             local poses = wl.Position
@@ -122,28 +221,35 @@ if SERVER then
             if wl.Detected == 0 or type(poses) ~= "table" then continue end
             if type(vels) ~= "table" then vels = wl.Velocities or {} end
 
-            for x = 1, #poses do
+            local poseCount = math.min(#poses, MAX_ARRAY_ENTRIES - #positions)
+            for x = 1, poseCount do
                 positions[#positions + 1] = poses[x]
-                velocities[#velocities + 1] = vels[x] or Vector()
+                velocities[#velocities + 1] = vels[x] or ZERO_VECTOR
             end
         end
 
+        local angleCount = #angles
+        local positionCount = #positions
+        if not O or not contactsChanged(angleCount, positionCount) then return end
+
         net.start(NET_CONTACTS)
-        net.writeUInt(#angles, 16)
-        for i = 1, #angles do
-            net.writeAngle(angles[i])
+        net.writeUInt(angleCount, 16)
+        for i = 1, math.min(angleCount, MAX_ARRAY_ENTRIES) do
+            local angle = angles[i]
+            net.writeAngle(Angle(0, angle.y, 0))
             net.writeBool(traceOrigins[i] ~= nil)
             if traceOrigins[i] ~= nil then
                 net.writeVector(traceOrigins[i])
                 net.writeAngle(traceAngles[i])
             end
         end
-        net.writeUInt(#positions, 16)
-        for i = 1, #positions do
+        net.writeUInt(positionCount, 16)
+        for i = 1, math.min(positionCount, MAX_ARRAY_ENTRIES) do
             net.writeVector(positions[i])
             net.writeVector(velocities[i])
         end
         net.send(O)
+        snapshotContacts(angleCount, positionCount)
     end)
 end
 
@@ -152,12 +258,14 @@ if CLIENT then
     local x, y = resx / 2 + DISPLAY_POS.x, resy / 2 - DISPLAY_POS.y
     local RWRAngles = {}
     local RWRTraceOrigins = {}
-    local RWRTraceAngles = {}
     local RWRTraceHits = {}
     local RWRTraceHitTimes = {}
+    local RWRTraceForwards = {}
+    local RWRTraceRights = {}
+    local RWRTraceUps = {}
     local MWRPoses = {}
     local MWRVelocities = {}
-    
+
     hook.add("drawhud", PREF .. "hudMain", function()
         color(COL_RED)
         simpleText(
@@ -168,54 +276,24 @@ if CLIENT then
             TEXT_ALIGN.CENTER
         )
     end)
-    
+
     if P ~= O then return end
-    
+
     local COL_BG = Color(0, 0, 0, 155)
     local RT_DISP = initRT("DISP")
     local RT_CENTER = initRT("CENTER")
     local RT_MISSILE = initRT("MISSILE")
     local SelfAng = 0
     local TraceStep = 0
+    local TraceTimerActive = false
 
-    net.receive(NET_CONTACTS, function()
-        local rwrCount = net.readUInt(16)
-        clearArray(RWRAngles)
-        clearTable(RWRTraceOrigins)
-        clearTable(RWRTraceAngles)
-        clearTable(RWRTraceHits)
-        clearTable(RWRTraceHitTimes)
-        for i = 1, rwrCount do
-            RWRAngles[i] = net.readAngle()
-            if net.readBool() then
-                RWRTraceOrigins[i] = net.readVector()
-                RWRTraceAngles[i] = net.readAngle()
-            end
-        end
-
-        local mwrCount = net.readUInt(16)
-        clearArray(MWRPoses)
-        clearArray(MWRVelocities)
-        for i = 1, mwrCount do
-            MWRPoses[i] = net.readVector()
-            MWRVelocities[i] = net.readVector()
-        end
-    end)
-    
-    timer.create(PREF .. "updateAngles", 0.1, 0, function()
-        if not isValid(SELF) then return end
-        SelfAng = SELF:getAngles().y
-    end)
-
-    local function getTraceDirection(baseAngle, step)
-        local forward = baseAngle:getForward()
-        local right = baseAngle:getRight()
-        local up = baseAngle:getUp()
+    local function getTraceDirection(forward, right, up, step)
         local phase = step % RWR_TRACE_STEPS
-        local coneRadius = math.tan(math.rad(RWR_TRACE_CONE_DEG)) * RWR_TRACE_DISTANCE
-        local radius = phase / RWR_TRACE_STEPS * coneRadius
+        local radius = phase / RWR_TRACE_STEPS * TRACE_CONE_RADIUS
         local theta = step * 2.39996322973
-        local target = forward * RWR_TRACE_DISTANCE + right * math.cos(theta) * radius + up * math.sin(theta) * radius
+        local target = forward * RWR_TRACE_DISTANCE
+            + right * math.cos(theta) * radius
+            + up * math.sin(theta) * radius
 
         return target:getNormalized()
     end
@@ -226,15 +304,21 @@ if CLIENT then
         return ent:getOwner() ~= O
     end
 
-    timer.create(PREF .. "rwrTrace", RWR_TRACE_INTERVAL, 0, function()
+    local function rwrTraceTick()
         TraceStep = TraceStep + 1
+        local now = timer_curtime()
 
-        for i = 1, #RWRAngles do
+        for i = 1, math.min(#RWRAngles, MAX_ARRAY_ENTRIES) do
             local origin = RWRTraceOrigins[i]
-            local angle = RWRTraceAngles[i]
-            if type(origin) ~= "Vector" or type(angle) ~= "Angle" then continue end
+            local forward = RWRTraceForwards[i]
+            local right = RWRTraceRights[i]
+            local up = RWRTraceUps[i]
+            if type(origin) ~= "Vector"
+                or type(forward) ~= "Vector"
+                or type(right) ~= "Vector"
+                or type(up) ~= "Vector" then continue end
 
-            local direction = getTraceDirection(angle, TraceStep + i * 7)
+            local direction = getTraceDirection(forward, right, up, TraceStep + i * 7)
             local traceData = trace.line(
                 origin + direction * RWR_TRACE_START_OFFSET,
                 origin + direction * RWR_TRACE_DISTANCE,
@@ -246,11 +330,67 @@ if CLIENT then
 
             if traceData.Hit and isValid(traceData.Entity) then
                 RWRTraceHits[i] = traceData.HitPos
-                RWRTraceHitTimes[i] = timer.curtime()
-            elseif timer.curtime() - (RWRTraceHitTimes[i] or 0) > RWR_HIT_HOLD_TIME then
+                RWRTraceHitTimes[i] = now
+            elseif now - (RWRTraceHitTimes[i] or 0) > RWR_HIT_HOLD_TIME then
                 RWRTraceHits[i] = nil
             end
         end
+    end
+
+    local function startRWRTraceTimer()
+        if TraceTimerActive then return end
+
+        timer.create(PREF .. "rwrTrace", RWR_TRACE_INTERVAL, 0, rwrTraceTick)
+        TraceTimerActive = true
+    end
+
+    local function stopRWRTraceTimer()
+        if not TraceTimerActive then return end
+
+        timer.remove(PREF .. "rwrTrace")
+        TraceTimerActive = false
+    end
+
+    net.receive(NET_CONTACTS, function()
+        local rwrCount = net.readUInt(16)
+        clearArray(RWRAngles)
+        clearTable(RWRTraceOrigins)
+        clearTable(RWRTraceForwards)
+        clearTable(RWRTraceRights)
+        clearTable(RWRTraceUps)
+        clearTable(RWRTraceHits)
+        clearTable(RWRTraceHitTimes)
+        local traceCount = 0
+        for i = 1, math.min(rwrCount, MAX_ARRAY_ENTRIES) do
+            RWRAngles[i] = net.readAngle()
+            if net.readBool() then
+                RWRTraceOrigins[i] = net.readVector()
+                local angle = net.readAngle()
+                RWRTraceForwards[i] = angle:getForward()
+                RWRTraceRights[i] = angle:getRight()
+                RWRTraceUps[i] = angle:getUp()
+                traceCount = traceCount + 1
+            end
+        end
+
+        local mwrCount = net.readUInt(16)
+        clearArray(MWRPoses)
+        clearArray(MWRVelocities)
+        for i = 1, math.min(mwrCount, MAX_ARRAY_ENTRIES) do
+            MWRPoses[i] = net.readVector()
+            MWRVelocities[i] = net.readVector()
+        end
+
+        if traceCount > 0 then
+            startRWRTraceTimer()
+        else
+            stopRWRTraceTimer()
+        end
+    end)
+
+    timer.create(PREF .. "updateAngles", 0.1, 0, function()
+        if not isValid(SELF) then return end
+        SelfAng = SELF:getAngles().y
     end)
 
     local function drawMWRContact(displayX, displayY, origin, baseYaw, curPos, curVel)
@@ -316,8 +456,9 @@ if CLIENT then
     end
 
     local function drawRWRTraceHits()
-        for i = 1, #RWRAngles do
-            if timer.curtime() - (RWRTraceHitTimes[i] or 0) > RWR_HIT_HOLD_TIME then continue end
+        local now = timer_curtime()
+        for i = 1, math.min(#RWRAngles, MAX_ARRAY_ENTRIES) do
+            if now - (RWRTraceHitTimes[i] or 0) > RWR_HIT_HOLD_TIME then continue end
 
             local hit = RWRTraceHits[i]
             if type(hit) ~= "Vector" then continue end
@@ -338,20 +479,21 @@ if CLIENT then
     end
 
     hook.add("drawhud", PREF .. "hudMain", function()
-        local yaw = render.getAngles().y - SelfAng
+        local viewYaw = render.getAngles().y
+        local yaw = viewYaw - SelfAng
         local m = Matrix()
         m:translate(Vector(x, y, 0))
-        m:rotate(Angle(0, render.getAngles().y, 0))
+        m:rotate(Angle(0, viewYaw, 0))
         render.pushMatrix(m)
             color(COL_WHITE)
             drawCenterRT(0, 0, RT_DISP)
         render.popMatrix()
-        for i = 1, #RWRAngles do
+        for i = 1, math.min(#RWRAngles, MAX_ARRAY_ENTRIES) do
             local rwrAngle = RWRAngles[i]
             if type(rwrAngle) ~= "Angle" then continue end
 
-            yaw = render.getAngles().y - rwrAngle.y
-            
+            yaw = viewYaw - rwrAngle.y
+
             color(COL_RWR)
             m = Matrix()
             m:translate(Vector(x, y, 0))
@@ -365,14 +507,18 @@ if CLIENT then
             render.pushMatrix(m)
                 line(-85 * ICON_SCALE, CENTER_RADIUS, 0, CENTER_RADIUS + 25 * ICON_SCALE, 2 * ICON_SCALE)
                 line(85 * ICON_SCALE, CENTER_RADIUS, 0, CENTER_RADIUS + 25 * ICON_SCALE, 2 * ICON_SCALE)
-                plus(0, CENTER_RADIUS + 25 * ICON_SCALE, 5 * ICON_SCALE, 5 * ICON_SCALE, 10 * ICON_SCALE, 10 * ICON_SCALE, 2 * ICON_SCALE)
+                plus(
+                    0, CENTER_RADIUS + 25 * ICON_SCALE,
+                    5 * ICON_SCALE, 5 * ICON_SCALE,
+                    10 * ICON_SCALE, 10 * ICON_SCALE, 2 * ICON_SCALE
+                )
             render.popMatrix()
         end
 
         color(COL_MWR)
         local eyePos = render.getEyePos()
         local eyeYaw = render.getEyeVector():getAngle().y
-        for i = 1, #MWRPoses do
+        for i = 1, math.min(#MWRPoses, MAX_ARRAY_ENTRIES) do
             drawMWRContact(x, y, eyePos, eyeYaw, MWRPoses[i], MWRVelocities[i] or Vector())
             local coords = MWRPoses[i]:toScreen()
             local arrowX, arrowY = drawScreenArrow(coords.x, coords.y)
@@ -382,7 +528,7 @@ if CLIENT then
                 drawCenterRT(arrowX, arrowY, RT_MISSILE)
             end
         end
-        
+
         color(COL_WHITE)
         drawCenterRT(x, y, RT_CENTER)
 
@@ -392,10 +538,10 @@ if CLIENT then
         color(COL_RWR)
         drawRWRTraceHits()
     end)
-    
+
     hook.add("renderoffscreen", PREF .. "drawStaticElements", function()
-        local x, y = 512, 512 
-        
+        local x, y = 512, 512
+
         selectClearRT(RT_DISP)
             color(COL_MAIN)
             circle(x, y, 86 * DISP_SCALE, DISP_SCALE)
@@ -403,16 +549,16 @@ if CLIENT then
             line(x, y - 25 * DISP_SCALE, x, y - 146 * DISP_SCALE, DISP_SCALE)
             line(x + 25 * DISP_SCALE, y, x + 146 * DISP_SCALE, y, DISP_SCALE)
             line(x - 25 * DISP_SCALE, y, x - 146 * DISP_SCALE, y, DISP_SCALE)
-            
+
             color(COL_BG)
             circleFilled(x, y, 150 * DISP_SCALE)
-            
+
             color(COL_MAIN)
             circle(x, y, 146 * DISP_SCALE, 2)
-            
+
             color(COL_BLACK)
             circle(x, y, 150 * DISP_SCALE, 1)
-            
+
         selectClearRT(RT_CENTER)
             color(COL_MAIN)
             centerRect(x, y - 5, 25 * DISP_SCALE, 2 * DISP_SCALE)
@@ -429,7 +575,8 @@ if CLIENT then
                 color(COL_MAIN)
                 centerRectOutline(0, 0, 14, 14, 2)
             render.popMatrix()
-        
+
         hook.remove("renderoffscreen", PREF .. "drawStaticElements")
     end)
 end
+-- sftool-allow: PREFLIGHT_LUA-PARSE-SKIPPED intentional GLua continue keeps trace scan flat

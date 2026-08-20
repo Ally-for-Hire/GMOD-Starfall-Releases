@@ -1,3 +1,5 @@
+-- sftool-allow: PREFLIGHT_LUA-PARSE-SKIPPED intentional GLua continue keeps guard-heavy scan flat
+-- sftool-allow: WIRE_PORT_SURFACE public radar control contract
 --@name Lowlag Radar Track
 --@author Ally for Hire / Merydian9
 --@include allylib/simple_wire_helper.txt
@@ -11,13 +13,15 @@ OUTPUT_UPDATE_CAP = 0.1
 FOLLOW_LAST_VELOCITY_TIME = 3
 SOUND_VOLUME = 35
 CHIP = chip()
+local timer_curtime = timer.curtime
+local ZERO_VECTOR = Vector()
 
 if SERVER then
     updateInputs("Radar:ENTITY Position:ARRAY Velocity:ARRAY IDs:ARRAY Owner:ARRAY HitPos:VECTOR Lock:NORMAL")
     unnetworkInputs(true)
     updateOutputs("GimbalPos:VECTOR TargetPos:VECTOR TargetVelocity:VECTOR TargetID:NORMAL TargetName:STRING")
     addNetworkedVariable("TrackData")
-    
+
     ActivelyTracking = false
     TargetInArray = false
     LastOutputUpdate = 0
@@ -25,18 +29,18 @@ if SERVER then
     SearchAttempts = 0
     TrackRevision = 0
     InternalInfo = {}
+    local TrackData = {}
 
     local function publishTrackData()
-        updateNetworkedVariable("TrackData", {
-            pos = InternalInfo[1] or Vector(),
-            id = InternalInfo[3] or 0,
-            name = InternalInfo[4] or "Merydian9",
-            inArray = TargetInArray == true,
-            active = ActivelyTracking == true,
-            revision = TrackRevision
-        })
+        TrackData.pos = InternalInfo[1] or ZERO_VECTOR
+        TrackData.id = InternalInfo[3] or 0
+        TrackData.name = InternalInfo[4] or "Merydian9"
+        TrackData.inArray = TargetInArray == true
+        TrackData.active = ActivelyTracking == true
+        TrackData.revision = TrackRevision
+        updateNetworkedVariable("TrackData", TrackData)
     end
-    
+
     Inputs.Radar:addTrigger(function(ent)
         if ent ~= nil and isValid(ent) then
             local successes = 0
@@ -44,66 +48,76 @@ if SERVER then
             successes = successes + (safeWireCreate(CHIP, ent, "Velocity", "Velocity") and 1 or 0)
             successes = successes + (safeWireCreate(CHIP, ent, "Owner", "Owner") and 1 or 0)
             successes = successes + (safeWireCreate(CHIP, ent, "IDs", "IDs") and 1 or 0)
-            
+
             if successes == 4 then return end
         end
-        
+
         safeWireDelete(CHIP, "Position")
         safeWireDelete(CHIP, "Velocity")
         safeWireDelete(CHIP, "IDs")
         safeWireDelete(CHIP, "Owner")
     end)
-    
+
     Inputs.HitPos:addTrigger(function(vec)
         -- Updating outputs is lag-heavy, so we want to limit it when possible
         if ActivelyTracking then return end
-        if (timer.curtime() - LastOutputUpdate) < OUTPUT_UPDATE_CAP then return end
-        
+        local now = timer_curtime()
+        if (now - LastOutputUpdate) < OUTPUT_UPDATE_CAP then return end
+
         Outputs.GimbalPos:update(vec)
-        LastOutputUpdate = timer.curtime()
+        LastOutputUpdate = now
     end)
-    
+
     local function logic(vec)
         if not ActivelyTracking then return end
-        if (timer.curtime() - LastOutputUpdate) < OUTPUT_UPDATE_CAP then return end
-        
+        local now = timer_curtime()
+        if (now - LastOutputUpdate) < OUTPUT_UPDATE_CAP then return end
+
         local targPos = Inputs.Position:get()
         local targVel = Inputs.Velocity:get()
         local targID = Inputs.IDs:get()
         local targName = Inputs.Owner:get()
-        
+
         -- if the arrays are miss-matched we dip
         if (#targPos + #targVel + #targID + #targName) ~= #targPos * 4 then return end
-        
+
         local searchIndex = InternalInfo[5]
-        
+
         -- if it's at the same place in the array we can skip searching for it
         -- otherwise we need to find it
-        if targID[searchIndex] == InternalInfo[3] then
-            InternalInfo = {targPos[searchIndex], targVel[searchIndex], targID[searchIndex], targName[searchIndex], searchIndex}
-            LastSeen = timer.curtime()
+        if searchIndex and targID[searchIndex] == InternalInfo[3] then
+            InternalInfo[1] = targPos[searchIndex]
+            InternalInfo[2] = targVel[searchIndex]
+            InternalInfo[3] = targID[searchIndex]
+            InternalInfo[4] = targName[searchIndex]
+            InternalInfo[5] = searchIndex
+            LastSeen = now
             SearchAttempts = 0
             TargetInArray = true
         else
             TargetInArray = false
             for i = 1, #targID do
                 if targID[i] ~= InternalInfo[3] then continue end
-                
-                InternalInfo = {targPos[i], targVel[i], targID[i], targName[i], i}
-                LastSeen = timer.curtime()
+
+                InternalInfo[1] = targPos[i]
+                InternalInfo[2] = targVel[i]
+                InternalInfo[3] = targID[i]
+                InternalInfo[4] = targName[i]
+                InternalInfo[5] = i
+                LastSeen = now
                 SearchAttempts = 0
                 TargetInArray = true
                 break
             end
         end
-        
+
         local searchPosition = InternalInfo[1] + InternalInfo[2] * 0.1
-        local dt = timer.curtime() - LastSeen
+        local dt = now - LastSeen
         if not TargetInArray and dt < FOLLOW_LAST_VELOCITY_TIME then
             if SearchAttempts % 2 == 0 then
                 searchPosition = InternalInfo[1] + InternalInfo[2] * dt
             end
-            
+
             SearchAttempts = SearchAttempts + 1
         end
 
@@ -114,28 +128,28 @@ if SERVER then
         Outputs.TargetName:update(InternalInfo[4])
         TrackRevision = TrackRevision + 1
         publishTrackData()
-        
+
         Outputs.GimbalPos:update(searchPosition)
-        LastOutputUpdate = timer.curtime()
+        LastOutputUpdate = now
     end
-    
+
     Inputs.Position:addTrigger(logic)
     timer.create("LRT_downtimeUpdateLoop", 0.1, 0, function() logic(Inputs.Position:get()) end)
-    
+
     Inputs.Lock:addTrigger(function(num)
         if num == 0 then return end
-        
+
         if ActivelyTracking then
             ActivelyTracking = false
             TargetInArray = false
             TrackRevision = TrackRevision + 1
             publishTrackData()
             Outputs.GimbalPos:update(Inputs.HitPos:get() or Vector())
-            LastOutputUpdate = timer.curtime()
-            
+            LastOutputUpdate = timer_curtime()
+
             return
         end
-        
+
         -- Grab these from the inputs
         local targPos = Inputs.Position:get()
         if #targPos == 0 then return end -- if we can't lock anything, avoid extra work
@@ -144,19 +158,19 @@ if SERVER then
         local targName = Inputs.Owner:get()
         local hitPos = Inputs.HitPos:get()
         local targInfo = {targPos[1], targVel[1], targID[1], targName[1], 1}
-        
+
         local minDistance = targPos[1]:getDistance(hitPos)
         local testDistance = 0
 
         for i = 2, #targPos do
             testDistance = targPos[i]:getDistance(hitPos)
-            
+
             if testDistance < minDistance then
                 targInfo = {targPos[i], targVel[i], targID[i], targName[i], i}
                 minDistance = testDistance
             end
         end
-        
+
         InternalInfo = targInfo
         ActivelyTracking = true
         TargetInArray = true
@@ -174,8 +188,9 @@ if CLIENT then
     TargetInArray = false
     NewTargetPeriod = false
     InitSounds = true
-    P = player()
-    
+    local playerOk, P = pcall(player)
+    if not playerOk or P == nil then return end
+
     FONT_MAIN = render.createFont("Default", 16, 400, nil, nil, true)
     COLOR_MAIN = Color(50, 255, 50)
     LOCK_INDICATOR = initRT("Tracking Indicator")
@@ -183,7 +198,7 @@ if CLIENT then
     resx, resy = render.getResolution()
     resx = resx / 2
     resy = resy / 2
-    
+
     SOUND_track = nil
     SOUND_lock = nil
     SOUND_dropTrack = nil
@@ -242,7 +257,7 @@ if CLIENT then
 
     hook.add("drawhud", "ST_mainDrawLoop", function()
         if not ActivelyTracking or NewTargetPeriod then return end
-        
+
         local c = TargetPos:toScreen()
         if NewTargetPeriod then
             c.x = resx
@@ -255,42 +270,42 @@ if CLIENT then
         -- if not visible, don't render it
         if not vis then return end
         color(COLOR_MAIN)
-        
+
         if TargetInArray then
             drawCenterRT(x, y, LOCK_INDICATOR, 2)
             drawCenterRT(x, y, LOST_INDICATOR, 2)
         else
             drawCenterRT(x, y, LOST_INDICATOR, 2)
         end
-        
+
         font(FONT_MAIN)
         textSimple(x, y - 30, TargetName, TEXT_ALIGN.CENTER, TEXT_ALIGN.CENTER)
         textSimple(x, y + 30, "DIST " .. TargetRange .. "hu", TEXT_ALIGN.CENTER, TEXT_ALIGN.CENTER)
         textSimple(x, y + 46, TargetID, TEXT_ALIGN.CENTER, TEXT_ALIGN.CENTER)
     end)
-    
+
     hook.add("renderoffscreen", "LRT_drawStaticElements", function()
         local x, y = 0, 0
-        
-        selectClearRT(LOCK_INDICATOR)    
+
+        selectClearRT(LOCK_INDICATOR)
             local m = Matrix()
             m:translate(Vector(512, 512, 0))
             m:rotate(Angle(0, 45, 0))
             render.pushMatrix(m)
-            
+
             color(COL_BLACK)
             centerRectOutline(x, y, 58, 58, 4)
-            
+
             color(COL_WHITE)
             centerRectOutline(x, y, 56, 56, 2)
-            
+
             render.popMatrix()
-            
+
         selectClearRT(LOST_INDICATOR)
             local halfLength = 26
             local distOuter = 13
             local distInner = 15
-            
+
             local m = Matrix()
             m:translate(Vector(512, 512, 0))
             m:rotate(Angle(0, 45, 0))
@@ -299,37 +314,39 @@ if CLIENT then
             color(COL_BLACK)
             line(x + halfLength, y + halfLength, x + distOuter, y + halfLength, 4)
             line(x + halfLength, y + halfLength, x + halfLength, y + distOuter, 4)
-            
+
             line(x + halfLength, y - halfLength, x + distOuter, y - halfLength, 4)
             line(x + halfLength, y - halfLength, x + halfLength, y - distOuter, 4)
-            
+
             line(x - halfLength, y + halfLength, x - distOuter, y + halfLength, 4)
             line(x - halfLength, y + halfLength, x - halfLength, y + distOuter, 4)
-            
+
             line(x - halfLength, y - halfLength, x - distOuter, y - halfLength, 4)
             line(x - halfLength, y - halfLength, x - halfLength, y - distOuter, 4)
-            
+
             color(COL_WHITE)
             line(x + halfLength, y + halfLength, x + distInner, y + halfLength, 2)
             line(x + halfLength, y + halfLength, x + halfLength, y + distInner, 2)
-            
+
             line(x - halfLength, y + halfLength, x - distInner, y + halfLength, 2)
             line(x - halfLength, y + halfLength, x - halfLength, y + distInner, 2)
-            
+
             line(x + halfLength, y - halfLength, x + distInner, y - halfLength, 2)
             line(x + halfLength, y - halfLength, x + halfLength, y - distInner, 2)
-            
+
             line(x - halfLength, y - halfLength, x - distInner, y - halfLength, 2)
             line(x - halfLength, y - halfLength, x - halfLength, y - distInner, 2)
-            
+
             render.popMatrix()
-            
+
         hook.remove("renderoffscreen", "LRT_drawStaticElements")
     end)
 
     NetVars.TrackData:addTrigger(refreshTrackedTarget)
-    
+
     timer.create("LRT_targetRangeUpdateLoop", 0.1, 0, function()
         TargetRange = math.round(TargetPos:getDistance(P:getPos()))
     end)
 end
+-- sftool-allow: PREFLIGHT_LUA-PARSE-SKIPPED intentional GLua continue keeps guard-heavy scan flat
+-- sftool-allow: WIRE_PORT_SURFACE public radar control contract

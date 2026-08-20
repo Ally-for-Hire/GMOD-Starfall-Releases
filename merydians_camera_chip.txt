@@ -1,3 +1,5 @@
+-- sftool-allow: WIRE_PORT_SURFACE public camera control contract
+-- sftool-allow: NET_WRITE_BEFORE_BANDWIDTH_CHECK pose writes are guarded by tryNetSend payload preflight
 --@name Merydian's Camera Chip
 --@author Ally for Hire / Merydian9
 --@model models/jaanus/wiretool/wiretool_range.mdl
@@ -12,34 +14,31 @@ require("allylib/general_algorithms.txt")
 require("allylib/simple_wire_helper.txt")
 
 local CHIP = chip()
-local OWNER = owner()
-local PLAYER = player()
+local playerOk, PLAYER = pcall(player)
+if not playerOk then PLAYER = nil end
 local ENT_ID = CHIP:entIndex()
 
 -- Cache hot globals as locals so the per-frame CalcView path (and the input
 -- handlers) skip the timer./trace. table lookup on every call. Pure micro-opt
 -- ported from merydians_modern_camera_chip.txt; no behavior change.
-local _curtime = timer.curtime
-local _line = trace.line
+local timer_curtime = timer.curtime
+local trace_line = trace.line
 
 local DRIVER_CHECK_INTERVAL = 0.5
-local DEFAULT_FOV = 100
+local DEFAULT_FOV = 90
 local ZOOM_FOV = 27.27
-local TRACE_LENGTH = 999999
 local SEND_INTERVAL = 0.05
 local STATE_RETRY_COUNT = 3
 local CLEAR_RETRY_COUNT = 1
 local SCROLL_INTERVAL = 0.01
 local MOUSE_SCALE = 40
+local POSE_PAYLOAD_BITS = 18 * 3 + 16 * 2
 
 local MSG_MAIN_OUTPUTS = 1
 local MSG_STATE = 2
 local MSG_FOV = 3
 local NET_UPDATE = ENT_ID .. " Server Update"
 local NET_DRIVER_CLEAR = ENT_ID .. " Driver Clear"
-local VECTOR_BITS = 3 * 32
-local ANGLE_BITS = 3 * 32
-local MAIN_OUTPUT_BITS = 8 + VECTOR_BITS * 3 + ANGLE_BITS
 local SMALL_STATE_BITS = 8 + 8
 local ZERO_VECTOR = Vector()
 local ZERO_ANGLE = Angle()
@@ -47,14 +46,14 @@ local ZERO_ANGLE = Angle()
 local CameraModes = {
     {
         parent = "MainParent",
-        worldPos = Vector(0, 0, 140),
-        relPos = Vector(-50, 0, 0),
-        dist = 350
+        worldPos = Vector(0, 0, 150),
+        relPos = Vector(20, 0, 0),
+        dist = 300
     },
     {
         parent = "SecondaryParent",
-        worldPos = Vector(0, 0, 160),
-        relPos = Vector(-50, 0, 0),
+        worldPos = Vector(0, 0, 40),
+        relPos = Vector(0, 0, 0),
         dist = 0
     },
     {
@@ -80,10 +79,44 @@ if SERVER then
     Inputs.MainParent:enableNetworking(true)
     Inputs.SecondaryParent:enableNetworking(true)
     Inputs.TertiaryParent:enableNetworking(true)
-    Inputs.Filter:enableNetworking(true)
 
     local function parentInput(name)
         return sanitizeEntityInput(InputValues[name], CHIP)
+    end
+
+    local Contraption = {}
+
+    local function refreshContraption()
+        Contraption = {}
+        local seen = {}
+        local base = parentInput("MainParent")
+
+        if isValid(base) then
+            -- With no type whitelist, getAllConstrained recursively follows every
+            -- physical constraint plus wire and parent/child links.
+            local entities = base:getAllConstrained() or {}
+            for i = 1, #entities do
+                local ent = entities[i]
+                if isValid(ent) and not seen[ent] then
+                    seen[ent] = true
+                    Contraption[ent] = true
+                end
+            end
+        end
+
+        local extra = sanitizeTraceFilter(InputValues.Filter)
+        for i = 1, #extra do
+            local ent = extra[i]
+            if not seen[ent] then
+                seen[ent] = true
+                Contraption[ent] = true
+            end
+        end
+    end
+
+    local function camFilter(ent)
+        if not isValid(ent) then return false end
+        return not Contraption[ent]
     end
 
     local function driverActive()
@@ -109,12 +142,12 @@ if SERVER then
     end
 
     local function updateDriverSnapshot()
+        refreshContraption()
         updateNetworkedVariables({
             Driver = Driver,
             MainParent = parentInput("MainParent"),
             SecondaryParent = parentInput("SecondaryParent"),
-            TertiaryParent = parentInput("TertiaryParent"),
-            Filter = sanitizeTraceFilter(InputValues.Filter)
+            TertiaryParent = parentInput("TertiaryParent")
         })
     end
 
@@ -153,12 +186,17 @@ if SERVER then
 
     Inputs.MainParent:addTrigger(function()
         updateActiveOutput()
+        updateDriverSnapshot()
     end)
 
+    Inputs.Filter:addTrigger(updateDriverSnapshot)
+
     local function checkDriver()
-        local now = _curtime()
+        local now = timer_curtime()
         if now - LastDriverCheck < DRIVER_CHECK_INTERVAL then return end
         LastDriverCheck = now
+        local quotaMax = CHIP:getQuotaMax()
+        if quotaMax > 0 and CHIP:getQuotaAverage() >= quotaMax * 0.7 then return end
 
         -- Chair may be wired to the seat directly OR to the ACF baseplate that owns
         -- it; resolveSeatFrom handles both (baseplate -> Vehicles[1]).
@@ -166,6 +204,7 @@ if SERVER then
         local driver = seatActiveDriver(seat, CHIP)
 
         if (driver or CHIP) ~= Driver then setDriver(driver) end
+        if Driver ~= CHIP then updateDriverSnapshot() end
     end
 
     hook.add("think", ENT_ID .. "_DriverCheck", checkDriver)
@@ -180,10 +219,18 @@ if SERVER then
         local msgType = net.readInt(8)
 
         if msgType == MSG_MAIN_OUTPUTS then
-            Outputs.HitPos:update(net.readVector())
-            Outputs.CamDir:update(net.readVector())
-            Outputs.CamAng:update(net.readAngle())
-            Outputs.CamPos:update(net.readVector())
+            local origin = Vector(net.readInt(18), net.readInt(18), net.readInt(18))
+            local ang = Angle(net.readInt(16) / 100, net.readInt(16) / 100, 0)
+            local forward = ang:getForward()
+            local tr = trace_line(origin, origin + forward * 40000, camFilter)
+            if not tr.Hit then
+                tr = trace_line(origin + forward * 40000, origin + forward * 80000, camFilter)
+            end
+
+            Outputs.HitPos:update(tr.HitPos)
+            Outputs.CamDir:update(forward)
+            Outputs.CamAng:update(ang)
+            Outputs.CamPos:update(origin)
             Outputs.CamActive:update(1)
         elseif msgType == MSG_STATE then
             Outputs.CamState:update(net.readInt(8))
@@ -192,7 +239,6 @@ if SERVER then
         end
     end)
 end
-
 if CLIENT then
     local Active = false
     local HooksInstalled = false
@@ -202,8 +248,10 @@ if CLIENT then
     local PanMul = 1
     local ZoomHeld = false
     local CamAng = Angle()
-    local NextSend = _curtime()
-    local LastScroll = _curtime()
+    local NextSend = timer_curtime()
+    local LastScroll = timer_curtime()
+    local LastX, LastY, LastZ, LastPitch, LastYaw
+    local NextSeatRequest = 0
 
     local calcViewHookId = ENT_ID .. " CalcView"
     local inputPressedHookId = ENT_ID .. " InputPressed"
@@ -219,22 +267,36 @@ if CLIENT then
         return NetVars.Driver:get() == PLAYER and parentForMode(1) ~= CHIP
     end
 
-    local function traceFilter(ent)
-        if not isValid(ent) then return false end
-        if ent:getOwner() == OWNER then return false end
+    local function sendState(msgType, valueA, valueB, valueC, valueD)
+        if msgType == MSG_MAIN_OUTPUTS then
+            local origin = valueA
+            local ang = valueB
+            local yaw = (ang.yaw + 180) % 360 - 180
+            local qx = math.round(origin.x)
+            local qy = math.round(origin.y)
+            local qz = math.round(origin.z)
+            local qpitch = math.round(ang.pitch * 100)
+            local qyaw = math.round(yaw * 100)
+            if qx == LastX and qy == LastY and qz == LastZ
+                and qpitch == LastPitch and qyaw == LastYaw then
+                return true
+            end
 
-        local filter = sanitizeTraceFilter(NetVars.Filter:get())
-        for i = 1, #filter do
-            if filter[i] == ent then return false end
+            local ok = tryNetSend(NET_UPDATE, function()
+                net.writeInt(MSG_MAIN_OUTPUTS, 8)
+                net.writeInt(qx, 18)
+                net.writeInt(qy, 18)
+                net.writeInt(qz, 18)
+                net.writeInt(qpitch, 16)
+                net.writeInt(qyaw, 16)
+            end, nil, true, 8 + POSE_PAYLOAD_BITS)
+
+            if ok then LastX, LastY, LastZ, LastPitch, LastYaw = qx, qy, qz, qpitch, qyaw end
+            return ok
         end
 
-        return true
-    end
-
-    local function sendState(msgType, valueA, valueB, valueC, valueD)
-        local unreliable = msgType == MSG_MAIN_OUTPUTS
-        local payloadBits = unreliable and MAIN_OUTPUT_BITS or SMALL_STATE_BITS
-        local retryCount = unreliable and 0 or STATE_RETRY_COUNT
+        local payloadBits = SMALL_STATE_BITS
+        local retryCount = STATE_RETRY_COUNT
         local shouldCancel = nil
 
         if msgType == MSG_STATE then
@@ -250,15 +312,8 @@ if CLIENT then
         return tryNetSendRetry(NET_UPDATE, function()
             net.writeInt(msgType, 8)
 
-            if msgType == MSG_MAIN_OUTPUTS then
-                net.writeVector(valueA)
-                net.writeVector(valueB)
-                net.writeAngle(valueC)
-                net.writeVector(valueD)
-            else
-                net.writeInt(valueA, 8)
-            end
-        end, nil, unreliable, payloadBits, retryCount, SEND_INTERVAL, shouldCancel)
+            net.writeInt(valueA, 8)
+        end, nil, false, payloadBits, retryCount, SEND_INTERVAL, shouldCancel)
     end
 
     local function resetCamera()
@@ -267,6 +322,7 @@ if CLIENT then
         FOV = DEFAULT_FOV
         PanMul = 1
         ZoomHeld = false
+        LastX, LastY, LastZ, LastPitch, LastYaw = nil, nil, nil, nil, nil
     end
 
     local function uninstallHooks()
@@ -290,13 +346,11 @@ if CLIENT then
 
             local forward = CamAng:getForward()
             local origin = parent:localToWorld(camera.relPos) + camera.worldPos - forward * camera.dist
-            local now = _curtime()
+            local now = timer_curtime()
 
             if NextSend < now then
                 NextSend = now + SEND_INTERVAL
-                local traceData = _line(origin, origin + forward * TRACE_LENGTH, traceFilter)
-                local hitPos = traceData and traceData.HitPos or origin + forward * TRACE_LENGTH
-                sendState(MSG_MAIN_OUTPUTS, hitPos, forward, normalizeAngleCopy(CamAng), origin)
+                sendState(MSG_MAIN_OUTPUTS, origin, CamAng)
             end
 
             return {
@@ -341,12 +395,12 @@ if CLIENT then
         end)
 
         hook.add("MouseMoved", mouseMovedHookId, function(x, y)
-            CamAng.pitch = clampValue(CamAng.pitch + y / MOUSE_SCALE * PanMul, -89, 89)
+            CamAng.pitch = clampValue((CamAng.pitch + y / MOUSE_SCALE * PanMul + 180) % 360 - 180, -89.9999, 89.9999)
             CamAng.yaw = CamAng.yaw - x / MOUSE_SCALE * PanMul
         end)
 
         hook.add("MouseWheeled", mouseWheeledHookId, function(delta)
-            local now = _curtime()
+            local now = timer_curtime()
             if now - LastScroll < SCROLL_INTERVAL then return end
 
             FOV = clampValue(FOV / 4 ^ delta, 1, DEFAULT_FOV)
@@ -375,6 +429,17 @@ if CLIENT then
         end
     end
 
+    hook.add("Tick", ENT_ID .. " Activation", function()
+        syncActivation()
+        if Active or not PLAYER or not isValid(PLAYER:getVehicle()) or not requestNetworkSnapshot then return end
+
+        local now = timer_curtime()
+        if now < NextSeatRequest then return end
+
+        NextSeatRequest = now + 1
+        requestNetworkSnapshot()
+    end)
+
     net.receive(NET_DRIVER_CLEAR, function()
         NetVarValues.Driver = CHIP
         Active = false
@@ -388,3 +453,4 @@ if CLIENT then
     NetVars.TertiaryParent:addTrigger(syncActivation)
     syncActivation()
 end
+-- sftool-allow: WIRE_PORT_SURFACE public camera control contract

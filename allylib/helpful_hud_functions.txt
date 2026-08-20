@@ -24,17 +24,28 @@ Function index:
 
 local InitializedClients = {}
 local SendData = {}
-local O = owner()
+local O = nil
+
+local function getOwnerSafe()
+    if O then return O end
+
+    local ok, ownerPly = pcall(owner)
+    if ok then O = ownerPly end
+
+    return O
+end
 
 hook.add("ClientInitialized", "HHF_storePlayers", function(ply)
     InitializedClients[ply] = true
 
-    if #SendData == 0 || ply != O then return end
+    local target = getOwnerSafe()
+    if not target then return end
+    if #SendData == 0 or ply ~= O then return end
 
     for name, var in SendData do
         net.start(name)
         net.writeType(var)
-        net.send(O)
+        net.send(target)
     end
 end)
 
@@ -42,10 +53,13 @@ end)
 -- name: the name of the stream
 -- value: the data being sent
 function sendData(name, value, target)
-    if InitializedClients[owner()] then
+    target = target or getOwnerSafe()
+    if not target then return false end
+
+    if InitializedClients[target] then
         net.start(name) 
         net.writeType(value) 
-        net.send(O)
+        net.send(target)
         return true
     end
 

@@ -10,26 +10,37 @@ require("allylib/general_algorithms.txt")
 require("allylib/helpful_hud_functions.txt")
 
 local PI =  3.14159265359
+local TWO_PI = PI * 2
 local RWR_RANGE = 400
+local METER_IN_UNITS = 39.3701
+local MAX_ARRAY_ENTRIES = 64 -- 64 contacts bounds net payloads and HUD work for this display
 
 local C = chip()
-local O = owner()
-local P = player()
+local ownerOk, O = pcall(owner)
+if not ownerOk then O = nil end
+local playerOk, P = pcall(player)
+if not playerOk then P = nil end
 
 if SERVER then
-    updateInputs("Base:ENTITY RWR:ENTITY RWR_Angles:ARRAY MWR_Positions:ARRAY MWR_Velocities:array WEP:ENTITY HORZ:ENTITY WYPT:ENTITY")
+    updateInputs(
+        "Base:ENTITY RWR:ENTITY RWR_Angles:ARRAY MWR_Positions:ARRAY "
+            .. "MWR_Velocities:array WEP:ENTITY HORZ:ENTITY WYPT:ENTITY"
+    )
     unnetworkInputs(true)
 
     local function syncMWRContacts(ply)
+        if not ply then return end
+
         local positions = InputValues.MWR_Positions
         local velocities = InputValues.MWR_Velocities
 
         if type(positions) ~= "table" or type(velocities) ~= "table" then return end
         if #positions ~= #velocities then return end
+        local count = math.min(#positions, MAX_ARRAY_ENTRIES)
 
         tryNetSend("MFDU_MWRPositionsSync", function()
-            net.writeInt(#positions, 16)
-            for i = 1, #positions do
+            net.writeInt(count, 16)
+            for i = 1, count do
                 net.writeVector(positions[i])
                 net.writeVector(velocities[i])
             end
@@ -37,9 +48,12 @@ if SERVER then
     end
 
     Inputs.RWR_Angles:addTrigger(function(array)
+        if not O then return end
+        local count = math.min(#array, MAX_ARRAY_ENTRIES)
+
         tryNetSend("MFDU_RWRAnglesSync", function()
-            net.writeInt(#array, 16)
-            for i = 1, #array do
+            net.writeInt(count, 16)
+            for i = 1, count do
                 net.writeAngle(array[i])
             end
         end, O)
@@ -75,10 +89,16 @@ if CLIENT then
     local LastUpdate = timer.curtime()
     
     local baseYaw = 0
+    local baseYawRad = 0
     local basePitch = 0
     local baseRoll = 0
     local basePos = Vector()
+    local baseVel = Vector()
     local directions = {"E", "S", "W", "N"}
+
+    local function clearArray(values)
+        for i = 1, math.min(#values, MAX_ARRAY_ENTRIES) do values[i] = nil end
+    end
 
     local RT_genericBackground = initRT("Generic Background")
     local RT_rwrBackground = initRT("RWR Background")
@@ -187,10 +207,11 @@ if CLIENT then
             
             color(COL_WHITE)
             local num = -180 / 12 
-            for i = 0, 2 * PI, PI / 12 do
+            for step = 0, 24 do
+                local i = step * PI / 12
                 num = num + 180 / 12
-                sx = math.cos(i + PI* 3 / 2) 
-                sy = math.sin(i + PI * 3 / 2)    
+                local sx = math.cos(i + PI * 3 / 2)
+                local sy = math.sin(i + PI * 3 / 2)
                 line(X + sx * 200, Y + sy * 200, X + sx * 210, Y + sy * 210)
             end
             
@@ -271,7 +292,7 @@ if CLIENT then
         if not Base:isValid() then Base = C end
         local X, Y = 512, 512
         local baseAngles = Base:getAngles()
-        baseYaw = (Base:getAngles().y + 360) % 360
+        baseYaw = (baseAngles.y + 360) % 360
         baseYawRad = math.rad(baseYaw)
         basePitch = baseAngles.p
         baseRoll = baseAngles.r
@@ -283,10 +304,11 @@ if CLIENT then
             selectClearRT(RT_rwrTickText)
             color(COL_WHITE)
             local num = -180 / 6 
-            for i = 0, 2 * PI, PI / 6 do
+            for step = 0, 12 do
+                local i = step * PI / 6
                 num = num + 180 / 6
-                sx = 225 * math.cos(i + PI * 3 / 2 - baseYawRad) 
-                sy = 225 * math.sin(i + PI * 3 / 2 - baseYawRad)  
+                local sx = 225 * math.cos(i + PI * 3 / 2 - baseYawRad)
+                local sy = 225 * math.sin(i + PI * 3 / 2 - baseYawRad)
                 
                 if num % 90 == 0 then color(COL_YELLOW) end
                 text(X + sx, Y + sy - 8, num, TEXT_ALIGN.CENTER)
@@ -294,10 +316,11 @@ if CLIENT then
             end
             color(COL_YELLOW)
             num = 0
-            for i = PI/2, 2 * PI, PI / 2 do
+            for step = 1, 4 do
+                local i = step * PI / 2
                 num = num + 1
-                sx = 65 * math.cos(i + PI * 3 / 2 - baseYawRad) 
-                sy = 65 * math.sin(i + PI * 3 / 2 - baseYawRad)  
+                local sx = 65 * math.cos(i + PI * 3 / 2 - baseYawRad)
+                local sy = 65 * math.sin(i + PI * 3 / 2 - baseYawRad)
     
                 text(X + sx, Y + sy - 8, directions[num], TEXT_ALIGN.CENTER)
             end
@@ -307,7 +330,7 @@ if CLIENT then
                 circle(X, Y, 50) 
             end
             color(COL_CYAN)
-            for i = 1, #RWRAngles do
+            for i = 1, math.min(#RWRAngles, MAX_ARRAY_ENTRIES) do
                 local curAng = RWRAngles[i]
                 local angYaw = (curAng.y + 360) % 360 
                 local m = Matrix()
@@ -322,10 +345,16 @@ if CLIENT then
             for i = 1, #MWRPositions do
                 local curPos = MWRPositions[i]
                 local curVel = MWRVelocities[i]
-                local hdg = ((math.atan2(curPos.y - basePos.y, curPos.x - basePos.x) - baseYaw + PI) % (2*PI)) - PI
+                local hdg = ((math.atan2(curPos.y - basePos.y, curPos.x - basePos.x) - baseYaw + PI) % TWO_PI) - PI
                 hdg = math.deg(-hdg)
-                local dist = basePos:getDistance(curPos) / 39.3701
-                local score = math.max(0, curVel:getNormalized():dot((basePos - curPos):getNormalized()))
+                local toBase = basePos - curPos
+                local distUnits = toBase:getLength()
+                local dist = distUnits / METER_IN_UNITS
+                local speed = curVel:getLength()
+                local score = 0
+                if speed > 0 and distUnits > 0 then
+                    score = math.max(0, curVel:dot(toBase) / (speed * distUnits))
+                end
                 
                 if score > 0.75 then
                     local m = Matrix()
@@ -336,7 +365,7 @@ if CLIENT then
                         circle(0, -dist / 2.05, 6, 2)
                     render.popMatrix()
                 else
-                    local vHdg = ((math.atan2(curVel.y, curVel.x) - baseYaw + PI) % (2*PI)) - PI
+                    local vHdg = ((math.atan2(curVel.y, curVel.x) - baseYaw + PI) % TWO_PI) - PI
                     vHdg = math.deg(-vHdg)
                 
                     local m = Matrix()
@@ -358,9 +387,12 @@ if CLIENT then
             selectClearRT(RT_wyptAll)
             color(COL_YELLOW)    
             text(X - 220, Y - 60, "ELEV      " .. math.round(basePos.z / 39.37 + 300) .. "M", TEXT_ALIGN.LEFT)   
-            text(X - 220, Y + 60, "0/S GRID      " .. math.round(basePos.x / 39.37) .. "," .. math.round(basePos.y / 39.37), TEXT_ALIGN.LEFT)  
+             local gridX = math.round(basePos.x / 39.37)
+             local gridY = math.round(basePos.y / 39.37)
+             text(X - 220, Y + 60, "0/S GRID      " .. gridX .. "," .. gridY, TEXT_ALIGN.LEFT)
             text(X - 220, Y + 90, "0/S ELEV      " .. math.round(basePos.z / 39.37 + 300) .. "M", TEXT_ALIGN.LEFT) 
-            text(X - 220, Y + 210, "GSPD        " .. math.round(baseVel:getLength() / 10.9361) .. "KMH", TEXT_ALIGN.LEFT) 
+             local groundSpeed = math.round(baseVel:getLength() / 10.9361)
+             text(X - 220, Y + 210, "GSPD        " .. groundSpeed .. "KMH", TEXT_ALIGN.LEFT)
         end
         
         if HORZ ~= nil then
@@ -373,16 +405,16 @@ if CLIENT then
 
     net.receive("MFDU_RWRAnglesSync", function()
         local count = net.readInt(16)
-        RWRAngles = {}
+        clearArray(RWRAngles)
         for i = 1, count do
             RWRAngles[i] = net.readAngle()
-        end    
+        end
     end)
     
     net.receive("MFDU_MWRPositionsSync", function()
         local count = net.readInt(16)
-        MWRPositions = {}
-        MWRVelocities = {}
+        clearArray(MWRPositions)
+        clearArray(MWRVelocities)
         for i = 1, count do
             MWRPositions[i] = net.readVector()
             MWRVelocities[i] = net.readVector()
