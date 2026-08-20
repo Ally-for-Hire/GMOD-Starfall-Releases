@@ -282,10 +282,30 @@ end
 -- valid entity other than the chip itself; unwired/cleared/dead reads as nil. Trigger-cached like
 -- every other input read (no isWired poll).
 local CHIP_ENT = chip()
+local WIRED_ENTITY_CACHE = {}
+local WIRED_ENTITY_RECHECK = 0.05
 function wiredEntity(name)
     local ent = InputValues[name]
-    if ent == nil or ent == CHIP_ENT or not isUsableEntity(ent) then return nil end
-    return ent
+    local cached = WIRED_ENTITY_CACHE[name]
+    local now = timer.curtime()
+
+    if not cached or cached.raw ~= ent then
+        if not cached then
+            cached = { raw = nil, value = nil, checked = 0 }
+            WIRED_ENTITY_CACHE[name] = cached
+        end
+        cached.raw = ent
+        cached.value = (ent ~= nil and ent ~= CHIP_ENT and isUsableEntity(ent)) and ent or nil
+        cached.checked = now
+        return cached.value
+    end
+
+    if cached.value and now - cached.checked >= WIRED_ENTITY_RECHECK then
+        cached.value = isUsableEntity(cached.value) and cached.value or nil
+        cached.checked = now
+    end
+
+    return cached.value
 end
 
 function changedClk(name, fn)

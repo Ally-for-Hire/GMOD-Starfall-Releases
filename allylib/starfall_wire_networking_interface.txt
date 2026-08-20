@@ -20,8 +20,8 @@ Public API
 
 Design choices for stability:
 - One small net message format. Budget preflight and retry/requeue, no streaming.
-- One server flush timer that batches dirty netvars into a single net message,
-  capped at MAX_RECORDS_PER_FLUSH per tick.
+- One queue-aware server flush pump that batches dirty netvars into a single net message,
+  capped at MAX_RECORDS_PER_FLUSH per callback and removed when the queue empties.
 - Client announces readiness once; server sends a snapshot to that player and
   adds them to the ready set when connect-send is enabled.
 - Default values come from the declared port type; no name heuristics.
@@ -66,6 +66,17 @@ local STRING_TERM_BITS = 8
 local VECTOR_BITS = 3 * 32
 local ANGLE_BITS = 3 * 32
 local ENTITY_BITS = 16 + 32
+local REVISION_BITS = 32
+local MAX_REVISION = 4294967295
+local SYNC_GENERATION = math.floor(timer.realtime() * 1000000) % (MAX_REVISION + 1)
+local NetVarRevisions = {}
+local WakeOutbound
+
+local function revisionIsNewer(revision, previous)
+    if previous == nil then return true end
+    local delta = (revision - previous) % 4294967296
+    return delta > 0 and delta < 2147483648
+end
 
 local TYPE_NIL = 0
 local TYPE_BOOL = 1
@@ -498,6 +509,7 @@ end
 -- Networking targets
 function networkTargetSet(target)
     NetworkTargets = target or nil
+    if WakeOutbound then WakeOutbound() end
     return true
 end
 
@@ -631,9 +643,11 @@ local function resolveTargets()
 end
 
 local function estimateRecordsBits(records)
-    local bits = NET_BASE_BITS + estimateStringBits(NET_MESSAGE) + 16
+    local bits = NET_BASE_BITS + estimateStringBits(NET_MESSAGE) + REVISION_BITS + 16
     for i = 1, #records do
-        bits = bits + estimateStringBits(records[i][1]) + estimateValueBits(records[i][2])
+        bits = bits + estimateStringBits(records[i][1])
+            + REVISION_BITS
+            + estimateValueBits(records[i][2])
     end
     return bits
 end
@@ -662,19 +676,20 @@ local function warnHeavySendBits(estBits, budget)
 end
 
 local function returnError(err) return err end
-
 local function sendRecordsBody(records, target)
     net.start(NET_MESSAGE)
+    net.writeUInt(SYNC_GENERATION, REVISION_BITS)
     net.writeUInt(#records, 16)
     for i = 1, #records do
         net.writeString(records[i][1])
+        net.writeUInt(records[i][3] or 0, REVISION_BITS)
         writeValue(records[i][2])
     end
     if target == nil then net.send() else net.send(target) end
 end
 
-local function sendRecords(records, targetOverride)
-    if #records <= 0 then return true end
+local function sendRecords(records, targetOverride, allowEmpty)
+    if #records <= 0 and not allowEmpty then return true end
     local target
     if targetOverride ~= nil then
         if not validRecipient(targetOverride) then return false, "target" end
@@ -700,43 +715,92 @@ local function sendRecords(records, targetOverride)
     return true
 end
 
-local sendRecordsOrRetry
-sendRecordsOrRetry = function(records, targetOverride, attempts)
-    local ok, reason = sendRecords(records, targetOverride)
-    if ok or reason ~= "budget" or (attempts or 0) <= 0 then return ok, reason end
-
-    timer.simple(FLUSH_INTERVAL, function()
-        if targetOverride ~= nil and not validRecipient(targetOverride) then return end
-        sendRecordsOrRetry(records, targetOverride, attempts - 1)
-    end)
-
-    return false, reason
-end
-
 if SERVER then
     local WireSelf = wire.self()
     local DirtyOrder = {}
     local DirtyLookup = {}
     local FlushRecords = {}
     local FlushSentEntries = {}
-    local FlushTimerActive = false
+    local PendingOutbound = {}
+    local PendingOutboundHead = 1
+    local PendingOutboundTail = 0
+    local SnapshotJobs = {}
+    local runStateDue
+    local FlushPumpActive = false
+    local FlushWakeAt = 0
     local flush
 
     local function clearArray(t)
         for i = 1, #t do t[i] = nil end
     end
 
-    local function ensureFlushTimer()
-        if FlushTimerActive then return end
-        FlushTimerActive = true
-        timer.create("SFWN_Flush", FLUSH_INTERVAL, 0, flush)
+    -- This is a one-shot wakeup, not an always-running sampler. Input/state callbacks
+    -- enqueue work and the pump re-arms only for the next actionable deadline.
+    local function scheduleFlush(delay)
+        delay = math.max(delay, 0.01)
+        FlushWakeAt = CurTime() + delay
+        timer.create("SFWN_Flush", delay, 1, flush)
     end
+
+    local function ensureFlushPump(delay)
+        delay = delay or FLUSH_INTERVAL
+        local wakeAt = CurTime() + delay
+        if not FlushPumpActive then
+            FlushPumpActive = true
+            scheduleFlush(delay)
+        elseif wakeAt < FlushWakeAt then
+            scheduleFlush(delay)
+        end
+    end
+
+    WakeOutbound = function() ensureFlushPump(0.01) end
 
     local function markDirty(entry)
         if DirtyLookup[entry.name] then return end
         DirtyLookup[entry.name] = true
         DirtyOrder[#DirtyOrder + 1] = entry
-        ensureFlushTimer()
+        ensureFlushPump()
+    end
+
+    local function queueSnapshot(ply)
+        if not validRecipient(ply) then return false end
+        if SnapshotJobs[ply] then return true end
+
+        local chunks = {}
+        local records = {}
+        local revisions = {}
+        for name, value in pairs(NetVarValues) do
+            local entry = rawget(NetVars, name)
+            if entry == nil or entry.enabled ~= false then
+                local entryRevision = entry and entry.revision or 0
+                records[#records + 1] = {name, clone(value), entryRevision}
+                revisions[name] = entryRevision
+                if #records >= MAX_RECORDS_PER_FLUSH then
+                    chunks[#chunks + 1] = records
+                    records = {}
+                end
+            end
+        end
+        if #records > 0 or #chunks == 0 then chunks[#chunks + 1] = records end
+
+        local job = {
+            Snapshot = true,
+            Target = ply,
+            Chunks = chunks,
+            Index = 1,
+            Attempts = SNAPSHOT_RETRY_COUNT,
+            AllowEmpty = #chunks == 1 and #chunks[1] == 0,
+            Revisions = revisions
+        }
+        SnapshotJobs[ply] = job
+        PendingOutboundTail = PendingOutboundTail + 1
+        PendingOutbound[PendingOutboundTail] = job
+        ensureFlushPump(0.01)
+        return true
+    end
+
+    local function sendSnapshotToPlayer(ply)
+        return queueSnapshot(ply)
     end
 
     function addNetworkedVariable(name, interval)
@@ -753,6 +817,8 @@ if SERVER then
         if same(entry.value, value) and not entry.dirty then return false end
         entry.value = clone(value)
         NetVarValues[name] = entry.value
+        entry.revision = ((entry.revision or 0) + 1) % (MAX_REVISION + 1)
+        NetVarRevisions[name] = entry.revision
         entry.dirty = true
         markDirty(entry)
         fireNetVarTriggers(name, value)
@@ -772,6 +838,11 @@ if SERVER then
     hook.add("input", "SFWN_Input", function(name, value)
         InputValues[name] = value
         InputValidity[name] = WireSelf:isWired(name)
+        local stateConfig = StateConfigs[name]
+        if stateConfig then
+            stateConfig.nextDue = 0
+            ensureFlushPump(0.01)
+        end
         local entry = rawget(NetVars, name)
         if entry and entry.fromInput and entry.enabled ~= false then
             updateNetworkedVariable(name, value)
@@ -781,14 +852,87 @@ if SERVER then
 
     -- Flush dirty netvars
     flush = function()
-        local dirtyCount = #DirtyOrder
-        if dirtyCount <= 0 then
-            timer.remove("SFWN_Flush")
-            FlushTimerActive = false
-            return
+        FlushWakeAt = 0
+        local pending = PendingOutbound[PendingOutboundHead]
+        if pending then
+            local records = pending.Records
+            if pending.Snapshot then
+                records = pending.Chunks[pending.Index]
+            end
+            local ok, reason = sendRecords(
+                records,
+                pending.Target,
+                pending.AllowEmpty)
+
+        if pending.Snapshot and ok then
+                pending.Index = pending.Index + 1
+                pending.Attempts = SNAPSHOT_RETRY_COUNT
+                if pending.Index <= #pending.Chunks then
+                    scheduleFlush(0.01)
+                    return
+                end
+
+                local catchup = {}
+                for name, value in pairs(NetVarValues) do
+                    local entry = rawget(NetVars, name)
+                    if entry == nil or entry.enabled ~= false then
+                        local revision = NetVarRevisions[name] or 0
+                        if revision ~= (pending.Revisions[name] or 0) then
+                            catchup[#catchup + 1] = {name, clone(value), revision}
+                            pending.Revisions[name] = revision
+                        end
+                    end
+                end
+                if #catchup > 0 then
+                    local catchupChunks = {}
+                    local catchupChunk = {}
+                    for i = 1, #catchup do
+                        catchupChunk[#catchupChunk + 1] = catchup[i]
+                        if #catchupChunk >= MAX_RECORDS_PER_FLUSH then
+                            catchupChunks[#catchupChunks + 1] = catchupChunk
+                            catchupChunk = {}
+                        end
+                    end
+                    if #catchupChunk > 0 then catchupChunks[#catchupChunks + 1] = catchupChunk end
+                    for i = 1, #catchupChunks do
+                        pending.Chunks[#pending.Chunks + 1] = catchupChunks[i]
+                    end
+                    scheduleFlush(0.01)
+                    return
+                end
+
+                ConnectSendTargets[pending.Target] = true
+                SnapshotJobs[pending.Target] = nil
+                PendingOutbound[PendingOutboundHead] = nil
+                PendingOutboundHead = PendingOutboundHead + 1
+                if #DirtyOrder > 0 then ensureFlushPump() end
+            elseif ok or reason ~= "budget" or pending.Attempts <= 0 then
+                if pending.Snapshot then SnapshotJobs[pending.Target] = nil end
+                PendingOutbound[PendingOutboundHead] = nil
+                PendingOutboundHead = PendingOutboundHead + 1
+            else
+                pending.Attempts = pending.Attempts - 1
+                scheduleFlush(FLUSH_INTERVAL)
+                return
+            end
         end
 
         local now = CurTime()
+        local stateWake = runStateDue and runStateDue(now) or nil
+        local nextWake = stateWake or math.huge
+        local dirtyCount = #DirtyOrder
+        if dirtyCount <= 0 and not PendingOutbound[PendingOutboundHead] then
+            if stateWake then
+                scheduleFlush(stateWake)
+            else
+                FlushPumpActive = false
+            end
+            if PendingOutboundHead > PendingOutboundTail then
+                PendingOutboundHead = 1
+                PendingOutboundTail = 0
+            end
+            return
+        end
         local writeIndex = 0
         clearArray(FlushRecords)
         clearArray(FlushSentEntries)
@@ -804,14 +948,21 @@ if SERVER then
                     entry.lastSent = now
                     local record = entry.record
                     if not record then
-                        record = { entry.name, entry.value }
+                        record = { entry.name, entry.value, entry.revision or 0 }
                         entry.record = record
                     else
                         record[2] = entry.value
+                        record[3] = entry.revision or 0
                     end
                     FlushRecords[#FlushRecords + 1] = record
                     FlushSentEntries[#FlushSentEntries + 1] = entry
                 else
+                    if entry.lastSent and interval > 0 then
+                        local remaining = entry.lastSent + interval - now
+                        if remaining > 0 and remaining < nextWake then
+                            nextWake = remaining
+                        end
+                    end
                     writeIndex = writeIndex + 1
                     DirtyOrder[writeIndex] = entry
                     DirtyLookup[entry.name] = true
@@ -819,10 +970,52 @@ if SERVER then
             end
         end
         for i = writeIndex + 1, dirtyCount do DirtyOrder[i] = nil end
-        if #FlushRecords <= 0 then return end
+        if nextWake == math.huge and #DirtyOrder > 0 then
+            nextWake = FLUSH_INTERVAL
+        end
+        if #FlushRecords <= 0 then
+            if PendingOutbound[PendingOutboundHead] then
+                scheduleFlush(0.01)
+                return
+            end
+            if nextWake == math.huge then
+                FlushPumpActive = false
+                return
+            end
+            scheduleFlush(nextWake)
+            return
+        end
 
         local ok, reason = sendRecords(FlushRecords)
-        if ok or reason ~= "budget" then return end
+        if ok then
+            if #DirtyOrder > 0 or PendingOutbound[PendingOutboundHead] or stateWake then
+                if nextWake == math.huge then nextWake = 0.01 end
+                scheduleFlush(nextWake)
+            else
+                FlushPumpActive = false
+            end
+            return
+        end
+
+        if reason ~= "budget" then
+            if reason == "target" then
+                for i = 1, #FlushSentEntries do
+                    local entry = FlushSentEntries[i]
+                    entry.dirty = true
+                    entry.lastSent = nil
+                    if not DirtyLookup[entry.name] then
+                        DirtyLookup[entry.name] = true
+                        DirtyOrder[#DirtyOrder + 1] = entry
+                    end
+                end
+            end
+            if stateWake then
+                scheduleFlush(stateWake)
+            else
+                FlushPumpActive = false
+            end
+            return
+        end
 
         for i = 1, #FlushSentEntries do
             local entry = FlushSentEntries[i]
@@ -833,6 +1026,8 @@ if SERVER then
                 DirtyOrder[#DirtyOrder + 1] = entry
             end
         end
+
+        scheduleFlush(FLUSH_INTERVAL)
     end
 
     -- State helpers
@@ -944,34 +1139,48 @@ if SERVER then
         end
     end
 
-    local StatePollTimerActive = false
-    local function ensureStatePollTimer()
-        if StatePollTimerActive then return end
-        StatePollTimerActive = true
-        timer.create("SFWN_StatePoll", STATE_POLL_INTERVAL, 0, function()
-            for prefix, cfg in pairs(StateConfigs) do
+    runStateDue = function(now)
+        local nextWake = STATE_POLL_INTERVAL
+
+        for prefix, cfg in pairs(StateConfigs) do
+            local nextDue = cfg.nextDue or now
+            if nextDue <= now then
                 local ent = resolveEntity(InputValues[prefix])
-                if cfg.kind == "gun" then pollGunState(prefix, ent, cfg.interval)
-                elseif cfg.kind == "prop" then pollPropState(prefix, ent, cfg.interval)
-                elseif cfg.kind == "custom" then pollCustomState(prefix, ent, cfg.interval) end
+                if cfg.kind == "gun" then
+                    pollGunState(prefix, ent, cfg.interval)
+                elseif cfg.kind == "prop" then
+                    pollPropState(prefix, ent, cfg.interval)
+                elseif cfg.kind == "custom" then
+                    pollCustomState(prefix, ent, cfg.interval)
+                end
+                cfg.nextDue = now + STATE_POLL_INTERVAL
+                nextDue = cfg.nextDue
             end
-        end)
+
+            local remaining = nextDue - now
+            if remaining > 0 and remaining < nextWake then
+                nextWake = remaining
+            end
+        end
+
+        if next(StateConfigs) == nil then return nil end
+        return nextWake
     end
 
     function addNetworkedGunState(prefix, interval, enableReloadTime)
         prefix = normalizePrefix(prefix, "Gun")
         registerStateFields(prefix, GUN_FIELDS, interval)
         if enableReloadTime then registerStateFields(prefix, GUN_RELOAD_FIELDS, interval) end
-        StateConfigs[prefix] = { kind = "gun", interval = interval or STATE_POLL_INTERVAL, reload = enableReloadTime == true }
-        ensureStatePollTimer()
+        StateConfigs[prefix] = { kind = "gun", interval = interval or STATE_POLL_INTERVAL, nextDue = CurTime(), reload = enableReloadTime == true }
+        ensureFlushPump()
         return true
     end
 
     function addNetworkedPropArmorState(prefix, interval)
         prefix = normalizePrefix(prefix, "Prop")
         registerStateFields(prefix, PROP_FIELDS, interval)
-        StateConfigs[prefix] = { kind = "prop", interval = interval or STATE_POLL_INTERVAL }
-        ensureStatePollTimer()
+        StateConfigs[prefix] = { kind = "prop", interval = interval or STATE_POLL_INTERVAL, nextDue = CurTime() }
+        ensureFlushPump()
         return true
     end
 
@@ -987,17 +1196,22 @@ if SERVER then
                 NetVarValues[prefix .. suffix] = fallback
             end
         end
-        StateConfigs[prefix] = { kind = "custom", interval = interval or STATE_POLL_INTERVAL, fields = fields }
-        if #fields > 0 then ensureStatePollTimer() end
+        StateConfigs[prefix] = {
+            kind = "custom",
+            interval = interval or STATE_POLL_INTERVAL,
+            nextDue = CurTime(),
+            fields = fields
+        }
+        if #fields > 0 then ensureFlushPump() end
         return #fields > 0
     end
 
     function updateNetworkedGunState(prefix, inputOrGun, interval)
         prefix = normalizePrefix(prefix, "Gun")
         if not StateConfigs[prefix] then
-            StateConfigs[prefix] = { kind = "gun", interval = interval or STATE_POLL_INTERVAL }
+            StateConfigs[prefix] = { kind = "gun", interval = interval or STATE_POLL_INTERVAL, nextDue = CurTime() }
         end
-        ensureStatePollTimer()
+        ensureFlushPump()
         pollGunState(prefix, resolveEntity(inputOrGun), interval)
         return true
     end
@@ -1005,9 +1219,9 @@ if SERVER then
     function updateNetworkedPropArmorState(prefix, inputOrProp, interval)
         prefix = normalizePrefix(prefix, "Prop")
         if not StateConfigs[prefix] then
-            StateConfigs[prefix] = { kind = "prop", interval = interval or STATE_POLL_INTERVAL }
+            StateConfigs[prefix] = { kind = "prop", interval = interval or STATE_POLL_INTERVAL, nextDue = CurTime() }
         end
-        ensureStatePollTimer()
+        ensureFlushPump()
         pollPropState(prefix, resolveEntity(inputOrProp), interval)
         return true
     end
@@ -1016,28 +1230,12 @@ if SERVER then
         prefix = normalizePrefix(prefix, "State")
         local cfg = StateConfigs[prefix]
         if not cfg or not cfg.fields then return false end
-        ensureStatePollTimer()
+        ensureFlushPump()
         pollCustomState(prefix, resolveEntity(inputOrEntity), interval)
         return true
     end
 
     -- Connect-send
-    local function sendSnapshotToPlayer(ply)
-        if not validRecipient(ply) then return end
-        local records = {}
-        for name, value in pairs(NetVarValues) do
-            local entry = rawget(NetVars, name)
-            if entry == nil or entry.enabled ~= false then
-                records[#records + 1] = { name, clone(value) }
-                if #records >= MAX_RECORDS_PER_FLUSH then
-                    sendRecordsOrRetry(records, ply, SNAPSHOT_RETRY_COUNT)
-                    records = {}
-                end
-            end
-        end
-        if #records > 0 then sendRecordsOrRetry(records, ply, SNAPSHOT_RETRY_COUNT) end
-    end
-
     net.receive(NET_MESSAGE, function(_, ply)
         pcall(net.readUInt, 16)
         -- The client appends a "needSnapshot" bool: true on an unconfirmed/forced
@@ -1048,7 +1246,6 @@ if SERVER then
         if not okBool then needSnapshot = true end   -- pre-bool client: be safe
         if not ConnectSendEnabled or not validRecipient(ply) then return end
         local isNew = not ConnectSendTargets[ply]
-        ConnectSendTargets[ply] = true
         if isNew or needSnapshot then sendSnapshotToPlayer(ply) end
     end)
 
@@ -1072,6 +1269,7 @@ if SERVER then
 end
 
 if CLIENT then
+    local CurrentSyncGeneration = nil
     function addNetworkedVariable(name, interval)
         return ensureNetVar(name)
     end
@@ -1108,7 +1306,7 @@ if CLIENT then
     -- ordering) left the client silently orphaned forever. Now the announce repeats
     -- every CONNECT_RETRY_INTERVAL until confirmed, then drops to a slow keepalive that
     -- heals a server reload / a transient drop from the ready set.
-    local NextAnnounce = 0
+    local AnnounceTimerActive = false
 
     local function sendAnnounceBody(needSnapshot)
         net.start(NET_MESSAGE)
@@ -1122,6 +1320,21 @@ if CLIENT then
         if not ok then pcall(net.abort) end
     end
 
+    local function scheduleAnnounce(delay)
+        if not ConnectSendEnabled then return end
+        AnnounceTimerActive = true
+        timer.create("SFWN_Announce", math.max(delay, 0.01), 1, function()
+            AnnounceTimerActive = false
+            if not ConnectSendEnabled then return end
+
+            sendAnnounce(false)
+            local nextDelay = ConnectSendAnnounced
+                and CONNECT_HEARTBEAT_INTERVAL
+                or CONNECT_RETRY_INTERVAL
+            scheduleAnnounce(nextDelay)
+        end)
+    end
+
     -- Force an immediate snapshot request (used by chips that detect they still lack a
     -- needed netvar, e.g. the camera sitting in a seat with StoredSeat still defaulted).
     function requestNetworkSnapshot()
@@ -1132,24 +1345,27 @@ if CLIENT then
 
     function enableConnectSend(enabled)
         ConnectSendEnabled = enabled == true
-        if not ConnectSendEnabled then return ConnectSendEnabled end
+        if not ConnectSendEnabled then
+            timer.remove("SFWN_Announce")
+            AnnounceTimerActive = false
+            ConnectSendAnnounced = false
+            return ConnectSendEnabled
+        end
 
-        NextAnnounce = 0
-        timer.create("SFWN_Announce", CONNECT_RETRY_INTERVAL, 0, function()
-            if not ConnectSendEnabled then return end
-            local now = (timer.realtime and timer.realtime()) or 0
-            -- Confirmed: only re-announce at the slow keepalive cadence.
-            if ConnectSendAnnounced and now < NextAnnounce then return end
-            sendAnnounce(false)
-            NextAnnounce = now + CONNECT_HEARTBEAT_INTERVAL
-        end)
+        if not AnnounceTimerActive then
+            scheduleAnnounce(0.01)
+        end
         return ConnectSendEnabled
     end
 
-    local function applyRecord(name, value)
+    local function applyRecord(name, revision, value)
+        local previousRevision = NetVarRevisions[name]
+        if not revisionIsNewer(revision, previousRevision) then return end
+
         local entry = ensureNetVar(name)
         local oldValue = NetVarValues[name]
         NetVarValues[name] = clone(value)
+        NetVarRevisions[name] = revision
         InputValues[name] = NetVarValues[name]
         InputValidity[name] = true
         local didChange = not same(oldValue, value)
@@ -1160,15 +1376,24 @@ if CLIENT then
     end
 
     net.receive(NET_MESSAGE, function()
+        local generation = net.readUInt(REVISION_BITS)
+        if CurrentSyncGeneration ~= generation then
+            CurrentSyncGeneration = generation
+            NetVarRevisions = {}
+        end
         local count = net.readUInt(16)
-        if count == 0 then return end
+        if count == 0 then
+            ConnectSendAnnounced = true
+            return
+        end
         -- Receiving records proves the server has us in its ready set: confirm so the
         -- announce backs off to the slow keepalive instead of retrying every 0.5s.
         ConnectSendAnnounced = true
         for i = 1, count do
             local name = net.readString()
+            local revision = net.readUInt(REVISION_BITS)
             local value = readValue()
-            applyRecord(name, value)
+            applyRecord(name, revision, value)
         end
     end)
 end

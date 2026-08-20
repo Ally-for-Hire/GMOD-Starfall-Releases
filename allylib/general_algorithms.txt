@@ -257,6 +257,7 @@ end
 -- ent: a Chair/Seat/Base input; self: the calling chip. Returns a usable seat
 -- (one with getDriver) or nil. Server-side only (resolveBaseplateSeat uses getWirelink).
 function resolveSeatFrom(ent, self)
+    if ent == nil or ent == 0 or ent == self then return nil end
     if not isValid(ent) or ent == self then return nil end
     if ent.getDriver then return ent end
     return resolveBaseplateSeat(ent, self)
@@ -266,10 +267,12 @@ end
 -- or nil, guarding the getDriver call so a non-vehicle seat never errors. Shared
 -- realm: getDriver is available client-side once the seat entity is networked.
 function seatActiveDriver(seat, self)
+    if seat == nil or seat == 0 or seat == self then return nil end
     if not isValid(seat) or seat == self then return nil end
     if not seat.getDriver then return nil end
 
     local driver = seat:getDriver()
+    if driver == nil or driver == 0 then return nil end
     if isValid(driver) then return driver end
     return nil
 end

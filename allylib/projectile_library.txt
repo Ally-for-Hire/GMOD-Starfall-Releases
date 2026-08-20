@@ -9,6 +9,7 @@ Function index:
 
 local allProjectiles = {}
 local explosiveQueue = {}
+local explosiveQueueHead = 1
 local dt = game.getTickInterval()
 local maxExplosiveDamage = 500
 Projectile = class("Projectile")
@@ -74,13 +75,19 @@ end
 --- Class Logic
 function projectile_tick()
     -- Creating the required entities
-    while prop.canSpawn() and #explosiveQueue > 0 do
-        local object = explosiveQueue[1][1]
-        local count = explosiveQueue[1][2]
+    while prop.canSpawn() and explosiveQueue[explosiveQueueHead] do
+        local queueEntry = explosiveQueue[explosiveQueueHead]
+        local object = queueEntry[1]
+        local count = queueEntry[2]
         
         if object.hitTarget then
-            table.remove(explosiveQueue, 1)
+            explosiveQueue[explosiveQueueHead] = nil
+            explosiveQueueHead = explosiveQueueHead + 1
             print("Explosives Unfinished, " .. count .. " left.")
+            if explosiveQueueHead > #explosiveQueue then
+                explosiveQueue = {}
+                explosiveQueueHead = 1
+            end
             continue    
         end
         
@@ -88,9 +95,16 @@ function projectile_tick()
         object.explosiveEntities[#object.explosiveEntities]:setColor4Part(0, 0, 0, 0)
         object.damage = math.max(object.damage - maxExplosiveDamage, 0)
         
-        explosiveQueue[1][2] = explosiveQueue[1][2] - 1
+        queueEntry[2] = count - 1
         
-        if count == 1 then table.remove(explosiveQueue, 1) end 
+        if count == 1 then
+            explosiveQueue[explosiveQueueHead] = nil
+            explosiveQueueHead = explosiveQueueHead + 1
+        end
+        if explosiveQueueHead > #explosiveQueue then
+            explosiveQueue = {}
+            explosiveQueueHead = 1
+        end
     end
     
     -- Doing projectile physics

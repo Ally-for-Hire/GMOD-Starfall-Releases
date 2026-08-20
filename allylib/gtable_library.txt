@@ -31,6 +31,14 @@ Function index:
 - `GTABLE:setSelf(val)`, `GTABLE:getSelf()`, `GTABLE:clearSelf()`: per-chip helpers.
 - `GTABLE:isReady()`: true once the table has completed startup and can be trusted.
 - `GTABLE:destroy(skipBroadcast)`: tears down hooks, timers, and optional network state.
+
+Protocol note:
+- The AUTH/ESTABLISH exchange is cooperative synchronization, not authentication or access
+  control. Any Starfall chip that knows a prefix can request its snapshot; do not store secrets
+  in GTABLE values.
+- Normal processor removal broadcasts `setSelf()` cleanup through the `removed` hook. A fatal
+  runtime error can bypass script hooks during Starfall's internal deinitialize path; consumers
+  that need crash-proof membership should add an expiry/lease at their protocol layer.
 ]]--
 
 --[[ Quick reference
@@ -65,7 +73,6 @@ GTABLE.__index = GTABLE
 
 GTABLE._registry = GTABLE._registry or {}
 GTABLE._idCounter = GTABLE._idCounter or 0
-GTABLE._nodeIdCounter = GTABLE._nodeIdCounter or 0
 
 local VERSION_PRUNE_INTERVAL = 10
 local VERSION_RETENTION = 30
@@ -73,11 +80,6 @@ local VERSION_RETENTION = 30
 local function nextId()
     GTABLE._idCounter = GTABLE._idCounter + 1
     return GTABLE._idCounter
-end
-
-local function nextNodeId()
-    GTABLE._nodeIdCounter = GTABLE._nodeIdCounter + 1
-    return GTABLE._nodeIdCounter
 end
 
 local function assertAlive(self)
@@ -222,7 +224,7 @@ end
 local function h_auth(self, sender, snapshot)
     self.onNetwork = true
     local changed = self:_mergeSnapshot(snapshot, "sync")
-    self:_markReady("sync")
+    self:_queueReady("sync")
     if changed then notify(self, nil, nil, "sync") end
 end
 
@@ -288,10 +290,13 @@ function GTABLE:new(prefix, opts)
     obj._selfKeyProvider = nil
     obj._versions = {}
     obj._clearStamp = nil
-    obj._nodeId = nextNodeId()
+    -- Entity indexes are unique among live processors. The previous per-instance counter
+    -- reset to 1 in every Starfall environment, allowing same-tick writers to emit equal
+    -- (time, writer, seq) stamps that peers could not order.
     obj._seq = 0
     obj._chip = chip()
     obj._chipIndex = obj._chip:entIndex()
+    obj._nodeId = obj._chipIndex
     obj._count = 0
     obj._deepCompare = opts.deepCompare == true
     obj._snapshotCache = nil
@@ -363,9 +368,20 @@ function GTABLE:_scheduleEstablish(establishDelay, takeoverDelay)
 end
 
 function GTABLE:_markReady(source)
+    self._readyQueued = false
     if self._ready then return end
     self._ready = true
     notify(self, nil, nil, source or "ready")
+end
+
+function GTABLE:_queueReady(source)
+    if self._ready or self._readyQueued then return end
+    self._readyQueued = true
+    timer.simple(0, function()
+        if not self._alive or self._ready then return end
+        self._readyQueued = false
+        self:_markReady(source)
+    end)
 end
 
 function GTABLE:_selfKey()
