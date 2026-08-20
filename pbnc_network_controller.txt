@@ -110,7 +110,8 @@ DO NOT CHANGE (interop contract - unmodified wire-era chips must interop):
   (bid ADDITIVE 2026-07-10: old claimants send none = ranked last, old requesters ignore it),
   PBNC_AWARD(id,pos,rounds,name,net)->winner, PBNC_RESPOND(net,id,acceptor)->all (additive;
   unknown to old chips = ignored); arbitration on the mission owner: lowest bid wins, ties fall
-  back to the original ARB_WINDOW earliest-wins-random. Full reference: wiki/scripts/pbnc.md.
+  back to the original ARB_WINDOW earliest-wins-random. The public API details are documented
+  in this file and in the release README.
 
 REALM: this file is shared-realm (owns holograms/HUD, so it is never client-stubbed; the API layer is
   server-only and self-guards with `if SERVER`). Detection: the PBNC_LIBRARY flag is authoritative;
