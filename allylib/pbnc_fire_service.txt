@@ -19,17 +19,15 @@ The host then does:
 The host must have required a CFBA ballistics lib exposing:
   CFBA_CanHit(base, pos)      -> bool     reachability (target pick + respond-order validation)
   CFBA_SolveStatic(base, pos) -> _, aim   the barrel aim point (host uses it for HAimPos)
+  PBNCFS_ConfirmFirePulse(fire)            called after the host's final Fire gate
 
-Behaviour (Auto/aim-assist confirmed 2026-07-01; respond orders + bids added 2026-07-10):
-  Auto ~= 0        : auto-claim the first REACHABLE open artillery mission (hold + pre-aim while
-                     requesting), then aim + auto-fire the awarded mission until the rounds expend.
-  AcceptsMissions  : the asset answers the player's manual `.-accept` fan-out: it claims THAT
-                     mission (bypassing the scan throttle) and, when awarded, auto-fires it to
-                     completion regardless of Auto. Not wired => the asset is not a valid respond
-                     target and ignores orders. An order it cannot fulfil is declined with a
-                     [Battery] reason line.
-  Neither          : aim-assist only - swing the turret onto an awarded mission but never pull the
-                     trigger (the player fires). Rounds are counted in every mode for reportRounds.
+Behaviour (explicit ServiceMode redesign 2026-07-20; respond orders + bids added 2026-07-10):
+  PBNCFS_MANUAL      : no background scan, claim, PBNC aim override, or fire. Any awarded mission
+                       is cancelled by the host before servicing begins.
+  PBNCFS_AIM_ASSIST  : no background scan; a directed `.-accept` order may claim a reachable
+                       mission, aim the turret, and report rounds, but never fires.
+  PBNCFS_AUTONOMOUS  : scans, claims, aims, and fires reachable missions when the host's safety
+                       gates permit it.
   Claim bids       : every claim carries a priority bid, LOWER wins arbitration: unoccupied
                      vehicles (Active off) outrank occupied ones, then the soonest shell TTA wins.
 ]]--
@@ -42,6 +40,9 @@ PBNCFS_REJECT_RESPONSE_INTERVAL = 8  -- min seconds between auto-response bursts
 PBNCFS_MAX_RESPONSE_LINES = 3        -- cap reject lines per burst so the owner's chat is never flooded
 PBNCFS_BID_OCCUPIED = 100  -- claim-bid penalty when someone is driving this vehicle (Active on)
 PBNCFS_BID_MAX_TTA  = 99   -- claim-bid TTA cap / no-solution fallback (keeps TTA below the penalty)
+PBNCFS_MANUAL = 0
+PBNCFS_AIM_ASSIST = 1
+PBNCFS_AUTONOMOUS = 2
 
 -- ============================ state ============================
 local ALIGN_DOT  = math.cos(math.rad(PBNCFS_ALIGN_DEG))
@@ -49,11 +50,14 @@ local CENTER_DOT = math.cos(math.rad(PBNCFS_CENTER_DEG))
 local ZERO       = Vector()
 local servicing  = false  -- currently working an awarded mission
 local servicedId = 0      -- id of the awarded mission being serviced (0 = none); resets the shot count on change
-local firedCount = 0      -- rounds counted since the current mission started
-local wasReady   = false  -- acfReady last tick (a shot = ready -> not-ready transition)
+local firedCount = 0      -- rounds actually observed since the current mission started
+local firePulsePending = false -- an autonomous one-tick Fire pulse awaiting physical confirmation
+local wasReady = false    -- acfReady last tick; fallback only for a pending autonomous pulse
+local lastMagRounds = 0   -- ACF CurrentShot snapshot; a decrease is an actual fired round
 local lastPick   = -1e9   -- last reachable-mission scan / claim time (throttle)
 local pendingId  = 0       -- open artillery mission held (claim requested) until awarded or it leaves the board
 local pendingPos = ZERO    -- that mission's position (pre-aim + reachability recheck while requesting)
+local pendingWaiting = false -- manual response held while the ballistic arrays are still building
 local cancelledId = 0      -- player-cancelled open pick; ignored until it leaves the board
 local GU_PER_METER = 39.3701 -- ACF m->GU, used only to print human-readable distances
 local lastRejectReport = -1e9 -- last idle "not accepting" / setup burst time (throttle)
@@ -62,6 +66,64 @@ local lastHoldReport = -1e9   -- last servicing "holding fire" evaluation/report
 -- ============================ helpers ============================
 local function vv(v)
     return type(v) == "Vector" and v:getLength() > 0
+end
+
+local function isDeferredReason(reason)
+    return reason == "ballistic arrays building"
+        or reason == "ballistic arrays waiting for muzzle velocity"
+        or reason == "ballistic arrays not ready"
+end
+
+-- Generic output-driven strike service for controllers that do not own a specific gun entity.
+-- The host supplies the platform body and target, then wires the returned aim/fire/release commands
+-- to its own weapon adapters. Existing PBNCFS_Service behavior is unchanged.
+local strikeNextFire = -1e9
+local strikeReleaseLatch = false
+local strikeLastMode = 0
+local strikeLastBase = nil
+
+function PBNCFS_StrikeService(now, base, targetPos, mode, armed, request, interval)
+    local valid = base and base:isValid() and base:isValidPhys()
+        and targetPos and targetPos ~= Vector()
+    if not valid then
+        strikeReleaseLatch = false
+        strikeNextFire = -1e9
+        strikeLastMode = 0
+        strikeLastBase = nil
+        return nil, false, false, false
+    end
+
+    local want = (armed or 0) ~= 0 and (request or 0) ~= 0
+    if not want then
+        strikeReleaseLatch = false
+        strikeNextFire = -1e9
+        strikeLastMode = mode or 0
+        strikeLastBase = base
+        return targetPos, false, false, true
+    end
+
+    local kind = mode or 0
+    if strikeLastBase ~= base or strikeLastMode ~= kind then
+        strikeReleaseLatch = false
+        strikeNextFire = -1e9
+    end
+    strikeLastBase = base
+    strikeLastMode = kind
+    if kind == 1 or kind == 5 then
+        if now >= strikeNextFire then
+            strikeNextFire = now + math.max(interval or 0.1, 0.05)
+            return targetPos, true, false, true
+        end
+        return targetPos, false, false, true
+    end
+
+    if kind == 2 or kind == 3 or kind == 4 then
+        local release = not strikeReleaseLatch
+        strikeReleaseLatch = true
+        return targetPos, false, release, true
+    end
+
+    return targetPos, false, false, true
 end
 
 -- find an open-mission record by id in the PBNC.listOpen() array (nil once it has left the board)
@@ -94,6 +156,7 @@ function PBNCFS_CancelPending()
     cancelledId = pendingId
     pendingId = 0
     pendingPos = ZERO
+    pendingWaiting = false
     lastPick = -1e9
     return true
 end
@@ -117,6 +180,21 @@ end
 function PBNCFS_Centered(gun, aim)
     if not (gun and gun:isValid() and vv(aim)) then return false end
     return gun:getForward():dot((aim - gun:getPos()):getNormalized()) >= CENTER_DOT
+end
+
+-- Hosts call this after their final Fire gate. It records a pending autonomous pulse; PBNCFS_Service
+-- confirms it from ACF's magazine count (or, only as a fallback, the ready->reload edge). This keeps
+-- a held/failed Wire trigger from consuming mission rounds. A pending pulse suppresses every later
+-- pulse until physical gun state acknowledges it, so a reload transition cannot duplicate a shot.
+function PBNCFS_ConfirmFirePulse(fired)
+    if (fired == true or (tonumber(fired) or 0) ~= 0) and servicing then
+        firePulsePending = true
+    end
+end
+
+-- Compatibility for existing hosts while they migrate to the explicit acknowledgement name.
+function PBNCFS_NotifyFired(fired)
+    PBNCFS_ConfirmFirePulse(fired)
 end
 
 -- ============================ auto-responses ============================
@@ -186,7 +264,8 @@ local function reportNoAccept(now, base, missions)
                 seen[reason] = true
                 local off = m.pos - base:getPos()
                 off:setZ(0)
-                report("not accepting \"" .. tostring(m.name) .. "\" (#" .. m.id .. ", " ..
+                local action = isDeferredReason(reason) and "waiting to accept" or "not accepting"
+                report(action .. " \"" .. tostring(m.name) .. "\" (#" .. m.id .. ", " ..
                     m.rounds .. " rds, " .. metersText(off:getLength()) .. "): " .. reason)
                 lines = lines + 1
             end
@@ -199,8 +278,8 @@ end
 -- setup fires on the operator, so holding there is expected -> silent). Silent too when the solution is
 -- good and the barrel is on target, i.e. the gun is actually firing. Throttled + solves at most once per
 -- window, so nothing extra runs on the 50 Hz path. The line carries the mission id / name from the record.
-local function reportHold(now, gun, base, current, remaining, ready, auto, acceptsMissions)
-    if (auto or 0) == 0 and not acceptsMissions then return end
+local function reportHold(now, gun, base, current, remaining, ready, serviceMode)
+    if serviceMode ~= PBNCFS_AUTONOMOUS then return end
     if now - lastHoldReport < PBNCFS_REJECT_RESPONSE_INTERVAL then return end
     lastHoldReport = now
 
@@ -211,7 +290,10 @@ local function reportHold(now, gun, base, current, remaining, ready, auto, accep
     elseif remaining <= 0 then
         reason = "no rounds remaining for this mission"
     elseif not ready then
-        reason = "gun not ready (reloading or out of ammo)"
+        -- ACF keeps Ready false while it reloads, and some loadouts transiently report zero linked
+        -- rounds during that hand-off. Firing is already serialized by the pulse acknowledgement;
+        -- reporting here would turn normal reloads into false battery warnings.
+        return
     else
         local aim, tta = solveHoldAim(base, firePos)
         if tta <= 0 then
@@ -233,10 +315,17 @@ local function reportHold(now, gun, base, current, remaining, ready, auto, accep
 end
 
 -- host calls this once per tick with the PBNC API records (missions = PBNC.listOpen(), current =
--- PBNC.current(), order = PBNC.takeRespondOrder()); active = someone is driving (claim-bid priority);
--- acceptsMissions = this asset answers manual .-accept fan-outs (and auto-fires what it wins).
+-- PBNC.current(), order = PBNC.takeRespondOrder()); active = someone is driving (claim-bid priority).
 -- Returns claimId (0 = none), claimBid, aimOverride (or nil), forceTurret, wantFire, remaining.
-function PBNCFS_Service(now, gun, base, missions, current, auto, active, acceptsMissions, order)
+function PBNCFS_Service(now, gun, base, serviceMode, missions, current, active, order)
+    local rawMode = tonumber(serviceMode)
+    serviceMode = rawMode
+    if rawMode == nil or rawMode ~= math.floor(rawMode)
+        or rawMode < PBNCFS_MANUAL or rawMode > PBNCFS_AUTONOMOUS then
+        serviceMode = PBNCFS_MANUAL
+    end
+    local scanning = serviceMode == PBNCFS_AUTONOMOUS
+    local responding = serviceMode ~= PBNCFS_MANUAL and (order ~= nil or pendingId ~= 0)
     local gunOk  = gun and gun:isValid()
     local baseOk = base and base:isValid()
 
@@ -245,19 +334,15 @@ function PBNCFS_Service(now, gun, base, missions, current, auto, active, accepts
         servicing = false
         servicedId = 0
         firedCount = 0
-        -- No acfReady() poll here: the servicing branch re-seeds the shot-count edge detector from
-        -- the gun on every idle->servicing transition (servicing is false here, so `not servicing`
-        -- fires below), which made this a dead 50 Hz entity-method call for every idle/manned host.
+        firePulsePending = false
         wasReady = false
+        lastMagRounds = 0
 
-        -- Auto scans + claims continuously; an AcceptsMissions asset participates only while a
+        -- Autonomous mode scans + claims continuously. Aim-assist mode participates only while a
         -- manual respond order is in flight (a fresh order, or the pending claim latch it created).
-        local scanning = (auto or 0) ~= 0
-        local responding = acceptsMissions and (order ~= nil or pendingId ~= 0)
-
         if (not scanning and not responding) or not gunOk or not baseOk then
             if not gunOk or not baseOk then
-                if order and acceptsMissions then
+                if order and serviceMode ~= PBNCFS_MANUAL then
                     -- a manual order deserves an immediate answer (rare + player-initiated)
                     report("cannot respond to mission #" .. tostring(order.id) .. ": "
                         .. (not gunOk and "no valid gun wired" or "no valid base wired"))
@@ -275,11 +360,13 @@ function PBNCFS_Service(now, gun, base, missions, current, auto, active, accepts
         end
 
         -- drop the pending / cancelled latches once their missions leave the board
-        if pendingId ~= 0 and not findById(missions, pendingId) then pendingId = 0 pendingPos = ZERO end
+        if pendingId ~= 0 and not findById(missions, pendingId) then
+            pendingId, pendingPos, pendingWaiting = 0, ZERO, false
+        end
         if cancelledId ~= 0 and not findById(missions, cancelledId) then cancelledId = 0 end
 
         local claimId = 0
-        if order and acceptsMissions then
+        if order and serviceMode ~= PBNCFS_MANUAL then
             -- manual respond order: latch onto THAT mission immediately (no scan throttle). Decline
             -- with a reason when it isn't a hittable open artillery mission on the board.
             local rec = findById(missions, order.id)
@@ -290,9 +377,15 @@ function PBNCFS_Service(now, gun, base, missions, current, auto, active, accepts
             end
             if ok then
                 pendingId, pendingPos = rec.id, rec.pos
+                pendingWaiting = false
                 cancelledId = 0
                 lastPick = now
                 claimId = rec.id
+            elseif rec and isDeferredReason(why) then
+                -- An explicit .-accept must survive the one-time build window. It is rechecked on
+                -- the normal claim throttle instead of being discarded as a terminal rejection.
+                pendingId, pendingPos, pendingWaiting = rec.id, rec.pos, true
+                report("waiting to respond to mission #" .. tostring(order.id) .. ": " .. why)
             else
                 report("cannot respond to mission #" .. tostring(order.id) .. ": "
                     .. (why or "no ballistic solution"))
@@ -304,13 +397,21 @@ function PBNCFS_Service(now, gun, base, missions, current, auto, active, accepts
             -- throttled tick so the host re-claims at most every POS_RETRY.
             lastPick = now
             local rec = findById(missions, pendingId)
-            if not rec or not CFBA_CanHit or not CFBA_CanHit(base, rec.pos) then
+            local canClaim, why = false, nil
+            if rec and CFBA_CanHit then canClaim, why = CFBA_CanHit(base, rec.pos) end
+            if canClaim then
+                pendingWaiting = false
+            elseif rec and pendingWaiting and isDeferredReason(why) then
+                -- Keep the manual response targeted at its original mission until the tables finish.
+                rec = nil
+            else
+                pendingWaiting = false
                 rec = scanning and pickTarget(base, missions) or nil
             end
             if rec then
                 pendingId, pendingPos = rec.id, rec.pos
                 claimId = rec.id
-            else
+            elseif not pendingWaiting then
                 pendingId, pendingPos = 0, ZERO
             end
         end
@@ -325,24 +426,35 @@ function PBNCFS_Service(now, gun, base, missions, current, auto, active, accepts
         return 0, nil, nil, false, false, 0
     end
 
-    -- servicing an awarded mission: count shots (any ready -> reloading edge), aim onto it, force turret
+    -- servicing an awarded mission: count physically observed shots, then aim onto it and force the
+    -- turret. Magazine decrements are authoritative for both autonomous and manual fire; the ready
+    -- edge is only a fallback when an autonomous pulse has no exposed magazine count.
     pendingId = 0
     pendingPos = ZERO
+    pendingWaiting = false
     if not servicing or current.id ~= servicedId then
         servicing = true
         servicedId = current.id
         firedCount = 0
+        firePulsePending = false
         wasReady = gun:acfReady()
+        lastMagRounds = gun:acfMagRounds()
     end
     local ready = gun:acfReady()
-    if wasReady and not ready then firedCount = firedCount + 1 end
+    local magRounds = gun:acfMagRounds()
+    if magRounds < lastMagRounds then
+        firedCount = firedCount + 1
+        firePulsePending = false
+    elseif firePulsePending and wasReady and not ready then
+        firedCount = firedCount + 1
+        firePulsePending = false
+    end
     wasReady = ready
+    lastMagRounds = magRounds
 
     local aimOv = vv(current.pos) and current.pos or nil
     local remaining = math.max(0, (current.rounds or 0) - firedCount)
-    -- AcceptsMissions assets auto-fire whatever they win (that is the meaning of the input); pure
-    -- aim-assist (neither Auto nor AcceptsMissions) still leaves the trigger to the player.
-    local wantFire = ((auto or 0) ~= 0 or acceptsMissions) and remaining > 0 and ready and aimOv ~= nil
-    reportHold(now, gun, base, current, remaining, ready, auto, acceptsMissions)
+    local wantFire = serviceMode == PBNCFS_AUTONOMOUS and remaining > 0 and ready and aimOv ~= nil and not firePulsePending
+    reportHold(now, gun, base, current, remaining, ready, serviceMode)
     return 0, nil, aimOv, aimOv ~= nil, wantFire, remaining
 end

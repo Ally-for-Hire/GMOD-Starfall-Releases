@@ -1,3 +1,6 @@
+-- sftool-allow: FUNCTION_TOO_LARGE intentional sequential fire-control state machine
+-- sftool-allow: WIRE_PORT_SURFACE public gun-controller contract
+-- sftool-allow: PERF_INCLUDE_CLOSURE_HEAVY shared PBNC/ballistics closure is not a live quota result
 --@name Merydian's Public Gun Controller
 --@author Ally for Hire / Merydian9
 --@include allylib/general_algorithms.txt
@@ -30,14 +33,8 @@ ZERO_VEC = Vector()
 ACTIVE_INTERVAL = 0.05
 LOCK_CLICK_DEBOUNCE = 0.15
 
--- Any of these wired = a manned aim-assist setup; none wired = unmanned drone battery (auto-fire).
-MANNED_SURFACES = {"Active", "Lock", "HitPos"}
-
--- Authoritative auto-service selector (edit here): nil = auto-detect from wiring, 0 = manned
--- aim-assist (player fires), 1 = constant-fire drone battery. Auto-detect: NO manned control surface
--- wired (MANNED_SURFACES above) => auto-fire; any manned wiring keeps it aim-assist. Detection is
--- trigger-driven: wiring a port fires its input event, which recomputes the mode (no polling).
-FORCE_AUTO = nil
+-- ServiceMode is explicit and shared with the private twin:
+-- 0 = manual, 1 = directed aim-assist (.−accept may claim, player fires), 2 = autonomous.
 
 ------------------------------------------------------------
 -- Top-level state
@@ -48,9 +45,6 @@ Locked = false
 LastLock = false
 LastLockClick = -1
 LoadPitchWired = false
--- Auto-service mode: FORCE_AUTO overrides when set; otherwise the wiring-inferred default, recomputed
--- by the manned-surface input triggers (see the trigger section).
-AutoDefault = 0
 -- PBNC open-mission cache, refreshed only when the net table actually changed (PBNC.onChange trigger)
 -- AND a claim path needs it -- no TTL polling.
 MissionsDirty = true
@@ -59,6 +53,53 @@ CachedMissions = {}
 -- Constant empty mission list for the modes that never read missions (aim-assist, or actively
 -- servicing). PBNCFS_Service only reads it (never mutates), so sharing one table is safe.
 local NO_MISSIONS = {}
+local CurrentMission = {}
+local FIRE_ALIGN_SETTLE_TICKS = 3 -- 150 ms at ACTIVE_INTERVAL; prevents a first-shot slew race
+local MANUAL_PBNC_POLL_INTERVAL = 0.2
+local NextManualPBNCCheck = 0
+local STATIC_SOLUTION_REFRESH = 0.1
+local STATIC_POSE_EPS_SQ = 0.25
+local STATIC_VELOCITY_EPS_SQ = 0.25
+local NextStaticSolutionRefresh = 0
+local AimDirty = true
+local LastStaticTarget, LastStaticAim, LastStaticFinal
+local LastStaticTTA, LastStaticGun, LastStaticBase
+local LastStaticGunPos, LastStaticBasePos, LastStaticGunVelocity
+FireAlignedTicks = 0
+HasManualTarget = false
+local ArrayReadyNotice = nil
+
+-- The ballistics library owns table generation; this controller owns the PBNC chat surface. Queue
+-- the notification until the battery has joined a net so a quick build at spawn is never silently lost.
+if CFBA_OnArraysBuilt then
+    CFBA_OnArraysBuilt(function(lowPoints, highPoints, lowMax, highMax, gunName)
+        ArrayReadyNotice = {
+            lowPoints = lowPoints,
+            highPoints = highPoints,
+            lowMax = lowMax,
+            highMax = highMax,
+            gunName = gunName
+        }
+        MissionsDirty = true
+    end)
+end
+
+local function announceArraysReady()
+    local notice = ArrayReadyNotice
+    if not notice or PBNC.currentNet() == "" then return end
+    local lowMeters = math.floor(notice.lowMax / 39.3701 + 0.5)
+    local highMeters = math.floor(notice.highMax / 39.3701 + 0.5)
+    if PBNC.chat("[Battery] Ballistic arrays ready for " .. tostring(notice.gunName) ..
+        ": low " .. notice.lowPoints .. " pts / " .. lowMeters .. "m; high " ..
+        notice.highPoints .. " pts / " .. highMeters .. "m.") then
+        ArrayReadyNotice = nil
+    end
+end
+
+local function targetLength(target)
+    if not target then return 0 end
+    return target:getLength()
+end
 
 ------------------------------------------------------------
 -- Main tick (20 Hz)
@@ -77,29 +118,71 @@ end
 -- wiredEntity() normalizes the helper's chip() ENTITY default to nil for unwired Gun/Base.
 local function main()
     local now = timer_curtime()
-    local auto = AutoDefault
+    local rawServiceMode = tonumber(ServiceMode)
+    local serviceMode = rawServiceMode
+    if rawServiceMode == nil or rawServiceMode ~= math.floor(rawServiceMode)
+        or rawServiceMode < PBNCFS_MANUAL or rawServiceMode > PBNCFS_AUTONOMOUS then serviceMode = PBNCFS_MANUAL end
     local active = Active ~= 0
     local gun = wiredEntity("Gun")
     local base = wiredEntity("Base")
     local hitPos = HitPos
     local loadPitch = LoadPitchWired and LoadPitch or nil
 
+    announceArraysReady()
+
+    -- The public controller is idle until an operator provides a manual aim point or PBNC service
+    -- is enabled. Keep that state outside the PBNC and ballistic pipelines.
+    if serviceMode == PBNCFS_MANUAL and not HasManualTarget then
+        if now >= NextManualPBNCCheck then
+            NextManualPBNCCheck = now + MANUAL_PBNC_POLL_INTERVAL
+            local current = PBNC.currentInto and PBNC.currentInto(CurrentMission) or PBNC.current()
+            if current then PBNC.abandon(current.id, "service mode manual") end
+        end
+        PBNCFS_CancelPending()
+        TurretActive = Locked and 0 or 1
+        HAimPos = ZERO_VEC
+        VAimPos = ZERO_VEC
+        TTA = 0
+        FinalPos = ZERO_VEC
+        FinalLocal = ZERO_VEC
+        Fire = 0
+        return
+    end
+
     if gun and gun ~= LastGun then
         if CFBA_SetGun then CFBA_SetGun(gun) end
         LastGun = gun
+        AimDirty = true
+        LastStaticTarget, LastStaticAim, LastStaticFinal = nil, nil, nil
+        LastStaticTTA, LastStaticGun, LastStaticBase = 0, nil, nil
+        LastStaticGunPos, LastStaticBasePos, LastStaticGunVelocity = nil, nil, nil
     end
 
-    -- PBNC auto-service: an awarded mission overrides the operator's HitPos aim and forces the
-    -- turret. Auto auto-fires anything reachable; AcceptsMissions answers the player's manual
-    -- .-accept fan-out (claims that mission with a priority bid, auto-fires it when won); plain
-    -- manned mode stays aim-assist. Mission records are fetched only when a claim path can use them
+    -- PBNC service: ServiceMode is the sole mission policy. Mission records are
+    -- fetched only when a claim path can use them
     -- AND the net table actually changed (PBNC.onChange marks MissionsDirty) -- PBNC.listOpen()
     -- walks + sorts + re-allocates the whole shared table per call, so it never runs on a quiet net.
-    local current = PBNC.current()
-    local order = PBNC.takeRespondOrder()
-    local acceptsMissions = AcceptsMissions ~= 0
+    local current, order
+    if serviceMode == PBNCFS_MANUAL then
+        -- Manual mode cannot claim or respond to missions. Keep safety cleanup, but do not scan
+        -- PBNC's shared mission/order tables at the controller's active output cadence.
+        if now >= NextManualPBNCCheck then
+            NextManualPBNCCheck = now + MANUAL_PBNC_POLL_INTERVAL
+            current = PBNC.currentInto and PBNC.currentInto(CurrentMission) or PBNC.current()
+        end
+    else
+        current = PBNC.currentInto and PBNC.currentInto(CurrentMission) or PBNC.current()
+        order = PBNC.takeRespondOrder()
+    end
+    if serviceMode == PBNCFS_MANUAL then
+        if current then PBNC.abandon(current.id, "service mode manual") current = nil end
+        PBNCFS_CancelPending()
+        order = nil
+    end
     local missions = NO_MISSIONS
-    if current == nil and (auto ~= 0 or order ~= nil or PBNCFS_HasPending()) then
+    local canReadMissions = serviceMode == PBNCFS_AUTONOMOUS
+        or order ~= nil or PBNCFS_HasPending()
+    if current == nil and serviceMode ~= PBNCFS_MANUAL and canReadMissions then
         if MissionsDirty then
             CachedMissions = PBNC.listOpen()
             MissionsDirty = false
@@ -107,29 +190,68 @@ local function main()
         missions = CachedMissions
     end
     local claimId, claimBid, aimOv, forceTurret, wantFire, remaining =
-        PBNCFS_Service(now, gun, base, missions, current, auto, active, acceptsMissions, order)
+        PBNCFS_Service(now, gun, base, serviceMode, missions, current, active, order)
     if claimId ~= 0 then PBNC.claim(claimId, claimBid) end
-    if current then PBNC.reportRounds(remaining) end
+    if current then
+        if PBNC.reportRoundsFor then PBNC.reportRoundsFor(current.id, remaining)
+        else PBNC.reportRounds(remaining) end
+    end
+    if not current then
+        FireAlignedTicks = 0
+    end
 
     local target = aimOv or hitPos
+    if not target then target = ZERO_VEC end
     local aimPos = target
     local finalPos = target
     local tta = 0
+    local missionArc = aimOv ~= nil
 
-    if gun and base and target:getLength() > 0 then
+    if gun and base and targetLength(target) > 0 then
         local solved = false
         -- A claimed mission is indirect fire: use the terrain-aware solve when the backend has it
         -- (prefers the low arc, lobs the high arc across the map when the low arc is blocked or
         -- falls short, tta = 0 when neither shell path is clear). Manual HitPos aiming stays plain
         -- direct-fire.
-        local solve = (aimOv and CFBA_SolveStaticClear) or CFBA_SolveStatic
-        if solve then
-            local staticTarget, staticAimPos, staticTta = solve(base, target)
-            if hasVectorValue(staticAimPos) then
-                aimPos = staticAimPos
-                tta = staticTta
-                if hasVectorValue(staticTarget) then finalPos = staticTarget end
-                solved = true
+        -- Manual aim retains the low-arc ballistic solve. A PBNC mission selects the terrain-aware
+        -- clear-arc solver instead, while ordinary operator aim keeps the direct-fire behavior.
+        local gunPos = MerysBallisticsKernel.getGunReferencePos(gun)
+        local gunVelocity = MerysBallisticsKernel.getInheritedVelocity(gun)
+        local basePos = base:getPos()
+        local poseStable = gunPos and basePos and gunVelocity and LastStaticGunPos and LastStaticBasePos
+            and LastStaticGunVelocity
+            and (gunPos - LastStaticGunPos):getLengthSqr() <= STATIC_POSE_EPS_SQ
+            and (basePos - LastStaticBasePos):getLengthSqr() <= STATIC_POSE_EPS_SQ
+            and (gunVelocity - LastStaticGunVelocity):getLengthSqr() <= STATIC_VELOCITY_EPS_SQ
+        local canReuse = not missionArc and not AimDirty and now < NextStaticSolutionRefresh
+            and LastStaticGun == gun and LastStaticBase == base and LastStaticTarget
+            and poseStable and (target - LastStaticTarget):getLengthSqr() <= 1
+        if canReuse then
+            aimPos = LastStaticAim
+            finalPos = LastStaticFinal
+            -- TTA is the flight duration for this aim solution, not a countdown timer. Keep
+            -- the solved value stable while reusing the static solution.
+            tta = LastStaticTTA
+            solved = hasVectorValue(aimPos)
+        else
+            local solve = (aimOv and (CFBA_SolveStaticClear or CFBA_SolveStatic)) or CFBA_SolveStatic
+            if solve then
+                local staticTarget, staticAimPos, staticTta = solve(base, target)
+                if hasVectorValue(staticAimPos) then
+                    aimPos = staticAimPos
+                    tta = staticTta
+                    if hasVectorValue(staticTarget) then finalPos = staticTarget end
+                    solved = true
+                    if not missionArc then
+                        LastStaticTarget, LastStaticAim, LastStaticFinal = target, aimPos, finalPos
+                        LastStaticTTA = tta
+                        LastStaticGun, LastStaticBase = gun, base
+                        LastStaticGunPos, LastStaticBasePos, LastStaticGunVelocity =
+                            gunPos, basePos, gunVelocity
+                        NextStaticSolutionRefresh = now + STATIC_SOLUTION_REFRESH
+                        AimDirty = false
+                    end
+                end
             end
         end
         if not solved then
@@ -146,7 +268,17 @@ local function main()
 
     -- fire only with a real firing solution (tta > 0): a mission with no clear/reachable arc solves
     -- to tta = 0, so the battery never puts a shell into a wall.
-    local fire = (wantFire and tta > 0 and PBNCFS_Aligned(gun, aimPos)) and 1 or 0
+    local aligned = PBNCFS_Aligned(gun, aimPos)
+    if aligned then
+        FireAlignedTicks = math.min(FIRE_ALIGN_SETTLE_TICKS, FireAlignedTicks + 1)
+    else
+        FireAlignedTicks = 0
+    end
+    local canFire = wantFire and tta > 0 and FireAlignedTicks >= FIRE_ALIGN_SETTLE_TICKS
+    -- The service grants exactly one pulse and withholds the next until ACF acknowledges the shot
+    -- through magazine/ready state. This controller only adds the final settle/solution gates.
+    local fire = canFire and 1 or 0
+    PBNCFS_ConfirmFirePulse(fire)
 
     -- Outputs are the helper's direct globals; unchanged writes are deduped inside the helper.
     TurretActive = (forceTurret or not Locked) and 1 or 0
@@ -176,28 +308,25 @@ end
 
 local function onGunChanged()
     LastGun = nil
-end
-
--- Wiring-driven auto-detect: wiring/unwiring a port fires its input event, and the helper caches
--- per-port wiredness from that same event -- so the mode recomputes exactly when wiring changes.
-local function refreshAutoMode()
-    if FORCE_AUTO ~= nil then AutoDefault = FORCE_AUTO return end
-    local manned = false
-    for i = 1, #MANNED_SURFACES do
-        if Inputs[MANNED_SURFACES[i]]:isValid() then manned = true break end
-    end
-    AutoDefault = manned and 0 or 1
+    AimDirty = true
 end
 
 local function refreshLoadPitch()
     LoadPitchWired = Inputs.LoadPitch:isValid()
+    AimDirty = true
 end
 
 inputClk("Lock", onLock)
 inputClk("Gun", onGunChanged)
 inputClk("LoadPitch", refreshLoadPitch)
-for _, name in ipairs(MANNED_SURFACES) do inputClk(name, refreshAutoMode) end
-PBNC.onChange(function() MissionsDirty = true end)
+inputClk("HitPos", function(value)
+    HasManualTarget = hasVectorValue(value)
+    AimDirty = true
+end)
+PBNC.onChange(function()
+    MissionsDirty = true
+    AimDirty = true
+end)
 
 ------------------------------------------------------------
 -- AUTOWIREBELOW -- nothing but port boilerplate past this marker
@@ -208,8 +337,13 @@ PBNC.onChange(function() MissionsDirty = true end)
 -- --@server chip feeding a server-side turret needs no replicated I/O. No PBNC mission wires
 -- either: the chip joins the net itself via the imported PBNC API; Fire still drives the ACF gun's
 -- fire input.
-updateInputs("Lock:NORMAL Active:NORMAL Gun:ENTITY Base:ENTITY HitPos:VECTOR LoadPitch:NORMAL AcceptsMissions:NORMAL")
-updateOutputs("TurretActive:NORMAL HAimPos:VECTOR VAimPos:VECTOR TTA:NORMAL FinalPos:VECTOR FinalLocal:VECTOR Fire:NORMAL")
+updateInputs("Lock:NORMAL Active:NORMAL Gun:ENTITY Base:ENTITY HitPos:VECTOR LoadPitch:NORMAL ServiceMode:NORMAL")
+ updateOutputs(
+     "TurretActive:NORMAL HAimPos:VECTOR VAimPos:VECTOR "
+         .. "TTA:NORMAL FinalPos:VECTOR FinalLocal:VECTOR Fire:NORMAL"
+ )
 unnetworkInputs(true)
-refreshAutoMode()
 refreshLoadPitch()
+HasManualTarget = hasVectorValue(HitPos)
+-- sftool-allow: FUNCTION_TOO_LARGE intentional sequential fire-control state machine
+-- sftool-allow: WIRE_PORT_SURFACE public gun-controller contract

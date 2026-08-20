@@ -1,0 +1,83 @@
+--@name Merys Neutral Ballistics Kernel
+--@author Ally for Hire / Merydian9
+--@server
+
+-- Static-only boundary shared by the public and private ballistic facades. This file must never
+-- contain target tracking, prediction, interception, or APS capability.
+if MerysBallisticsKernel == nil then MerysBallisticsKernel = {} end
+
+local ZERO_VEC = Vector()
+local FRAME_GUN = nil
+local FRAME_BASE = nil
+local FRAME_TIME = -1
+local FRAME_GUN_POS = ZERO_VEC
+local FRAME_VELOCITY = ZERO_VEC
+local FRAME_ANCESTOR = nil
+local FRAME_DIRECT_PARENT = nil
+local NEXT_ANCESTOR_SCAN = -1
+
+-- ACF samples the unparented ancestor's current velocity. Walking every parent on every solver
+-- tick is needlessly expensive on vehicle contraptions, so retain the chain result briefly while
+-- still sampling the current position and velocity for each solve.
+local ANCESTOR_SCAN_INTERVAL = 0.25
+
+local function resolveAncestor(gun, now)
+    if not gun or not gun:isValid() then return nil end
+
+    local directParent = gun:getParent()
+    if gun == FRAME_GUN and FRAME_ANCESTOR and FRAME_ANCESTOR:isValid()
+        and directParent == FRAME_DIRECT_PARENT and now < NEXT_ANCESTOR_SCAN then
+        return FRAME_ANCESTOR
+    end
+
+    local ancestor = gun
+    local parent = directParent
+    while isValid(parent) do
+        ancestor = parent
+        parent = ancestor:getParent()
+    end
+    FRAME_ANCESTOR = ancestor
+    FRAME_DIRECT_PARENT = directParent
+    NEXT_ANCESTOR_SCAN = now + ANCESTOR_SCAN_INTERVAL
+    return ancestor
+end
+
+function MerysBallisticsKernel.beginFrame(now, gun, base)
+    if now == FRAME_TIME and gun == FRAME_GUN and base == FRAME_BASE then return end
+    FRAME_TIME = now
+    if gun and gun:isValid() then
+        local ancestor = resolveAncestor(gun, now)
+        FRAME_GUN = gun
+        FRAME_BASE = base
+        FRAME_GUN_POS = gun:getMassCenterW() or gun:getPos()
+        FRAME_VELOCITY = (ancestor and ancestor:getVelocity()) or ZERO_VEC
+    else
+        FRAME_GUN = gun
+        FRAME_BASE = base
+        FRAME_GUN_POS = ZERO_VEC
+        FRAME_VELOCITY = ZERO_VEC
+        FRAME_ANCESTOR = nil
+        FRAME_DIRECT_PARENT = nil
+        NEXT_ANCESTOR_SCAN = -1
+    end
+end
+
+function MerysBallisticsKernel.getGunReferencePos(gun)
+    if not gun or not gun:isValid() then return nil end
+    if gun == FRAME_GUN then
+        -- Cache checks may run before beginFrame's solver call. Refresh the cheap pose sample
+        -- here so a moving gun cannot look static merely because the previous solve was cached.
+        FRAME_GUN_POS = gun:getMassCenterW() or gun:getPos()
+        return FRAME_GUN_POS
+    end
+    return gun:getMassCenterW() or gun:getPos()
+end
+
+function MerysBallisticsKernel.getInheritedVelocity(gun)
+    if not gun or not gun:isValid() then return ZERO_VEC end
+    local now = timer.curtime()
+    local ancestor = resolveAncestor(gun, now)
+    local velocity = (ancestor and ancestor:getVelocity()) or ZERO_VEC
+    if gun == FRAME_GUN then FRAME_VELOCITY = velocity end
+    return velocity
+end

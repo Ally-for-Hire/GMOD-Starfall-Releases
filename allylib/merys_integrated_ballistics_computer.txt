@@ -1,6 +1,9 @@
 --@name Mery's Integrated Ballistics Computer
 --@author Ally for Hire / Merydian9
 --@server
+--@include merys_ballistics_kernel.txt
+
+require("merys_ballistics_kernel.txt")
 
 --[[
 Function index:
@@ -12,6 +15,8 @@ Function index:
 - `CFBA_SolveStaticClear(base, targetPos)`: terrain-aware mission solve - prefers the low arc, lobs the
   high arc when the low arc is blocked/short, returns tta=0 when neither shell path is clear.
 - `CFBA_CanHit(base, targetPos)`: reachability for PBNC auto-accept; second return = human reason when false.
+- `CFBA_GetArrayStatus()`: returns readiness/build state and the low/high lookup sizes/ranges.
+- `CFBA_OnArraysBuilt(fn)`: calls `fn(lowPoints, highPoints, lowMax, highMax, gunName)` after each build.
 - `ballisticTime(distance)`: interpolates travel time for a ballistic distance.
 - `ballisticDistance(time)`: interpolates traveled distance for a flight time.
 - `ballisticDropScale(time)`: returns vertical drop scale for a given time of flight.
@@ -31,12 +36,12 @@ local GZ = -G[3]
 local TIME_STEP = 0.03
 local VALIDGUN = false
 
--- Max-CPU build (ported from the lead computer 1.0.29): per-tick work is bounded by the chip's OWN
+-- Quota-sliced build (ported from the lead computer): per-tick work is bounded by the chip's OWN
 -- quota, not a fixed iteration count -- integrate until QUOTA_RATIO_MAX of THIS tick's quota is spent
 -- (re-checked every ADVANCE_CHUNK steps), then resume on the very next tick (STEP_INTERVAL = 0). The
--- 89-degree high-arc sweep below needs this: at the old fixed 12 iters/tick it would take minutes.
--- The build is transient (a few seconds); back QUOTA_RATIO_MAX off if a server ever errors on quota.
-local QUOTA_RATIO_MAX = 0.85
+-- 89-degree high-arc sweep below still resumes every tick, but most shared quota remains available
+-- for the HGA and other vehicle chips during spawn. The generated table is identical, only slower.
+local QUOTA_RATIO_MAX = 0.35
 local STEP_INTERVAL = 0
 local ADVANCE_CHUNK = 4       -- integration steps between quota re-checks
 local TICK_ITER_BACKSTOP = 4096 -- hard per-tick iter cap if getQuotaMax() reads 0 (isOverBudget off)
@@ -64,6 +69,7 @@ local DATASET = {}
 -- STEEPEST angle kept per distance so "high" always means the true lob.
 local HIGH_DATASET = {}
 local COEFFS = nil
+local ARRAY_BUILD_LISTENERS = {}
 
 local ZERO_VEC = Vector()
 local UPDATE_TOKEN = 0
@@ -94,8 +100,9 @@ local D_MAX = 0
 local HIGH_D_MIN = 0
 local HIGH_D_MAX = 0
 
--- 30 (was 6) so cross-map high-arc lobs fit in the table; the quota-gated build absorbs the extra sweep.
-local MAX_TIME = 30
+-- 60 (was 30) so slow artillery's descending/high branch is not discarded before it produces any
+-- samples. The quota-gated build absorbs the extra sweep, and the solver still rejects true misses.
+local MAX_TIME = 60
 local INTERCEPT_TIME_EPS = 0.005
 local GUN_UPDATE_INTERVAL = 1
 local IMPACT_HIT_RADIUS = 24
@@ -330,8 +337,7 @@ local function hasVecValue(v)
 end
 
 local function getGunReferencePos(gun)
-    if not gun or not gun:isValid() then return nil end
-    return gun:getMassCenterW() or gun:getPos()
+    return MerysBallisticsKernel.getGunReferencePos(gun)
 end
 
 -- Inherited (base-motion) velocity, matching ACF EXACTLY: a fired round gets
@@ -340,16 +346,7 @@ end
 -- which is exactly why ACF (and this solver) samples the ancestor, never the gun itself. The old
 -- gun:getVelocity() sample read ZERO on parented builds, so their moving-platform aim never led.
 local function getInheritedVelocity(gun)
-    if not gun or not gun:isValid() then return ZERO_VEC end
-
-    local ancestor = gun
-    local parent = gun:getParent()
-    while isValid(parent) do
-        ancestor = parent
-        parent = ancestor:getParent()
-    end
-
-    return ancestor:getVelocity() or ZERO_VEC
+    return MerysBallisticsKernel.getInheritedVelocity(gun)
 end
 
 -- Drift time of the INHERITED (base) velocity over one flight. ACF drags the WHOLE flight vector, so
@@ -445,20 +442,219 @@ local function highArcShotForDistance(distance)
     return interpolateHighDistanceToShot(distance)
 end
 
-local function buildAimPosAtAngle(gunPos, futureRel, angle)
-    local horizX = futureRel[1]
-    local horizY = futureRel[2]
-    local horizLen = math.sqrt(horizX * horizX + horizY * horizY)
+-- The high dataset is a fast ground-level seed, not the final answer. A target above/below the gun
+-- changes the descending branch enough that simply adding its Z to a ground-impact aim can miss short.
+-- Refine the seeded elevation against the same 3D drag integrator used for clearance, then retain the
+-- usual arc walk as the final terrain verdict.
+local HIGH_DIRECT_MIN_ANGLE = math.rad(45)
+local HIGH_DIRECT_MAX_ANGLE = math.rad(MAX_TURRET_ELEVATION)
+local HIGH_DIRECT_STEP = math.rad(0.5)
+local HIGH_DIRECT_REFINES = 2
+-- Search the high branch top-down so the first root found is always the steepest one. A previous
+-- fixed 20 x 2-degree climb from 45 stopped at 85 and missed close 105mm lobs around 88 degrees.
+local HIGH_DIRECT_SCAN_STEP = math.rad(4)
+local HIGH_DIRECT_SCAN_STEPS = math.ceil(
+    (HIGH_DIRECT_MAX_ANGLE - HIGH_DIRECT_MIN_ANGLE) / HIGH_DIRECT_SCAN_STEP
+)
+local HIGH_DIRECT_NIL_REFINES = 8
+local HIGH_DIRECT_ROOT_REFINES = 8
+-- Coarse samples only locate a high-branch sign change. The final secant refinement still runs at
+-- TIME_STEP, avoiding dozens of long-flight integrations at the expensive 0.03 s resolution.
+local HIGH_DIRECT_COARSE_STEP = 0.12
+-- Keep the numerical root tighter than the shell hit-radius so the clearance pass is not handed a
+-- trajectory that is technically solved but still lands visibly short.
+local HIGH_DIRECT_EPS_Z = 6
 
-    if horizLen > 0 then
-        local aimOffsetZ = futureRel[3] + math.tan(angle) * horizLen
-        return Vector(gunPos[1] + horizX, gunPos[2] + horizY, gunPos[3] + aimOffsetZ)
+local function buildAimPosAtElevation(gunPos, aimRel, elevation)
+    local horizLen = math.sqrt(aimRel[1] * aimRel[1] + aimRel[2] * aimRel[2])
+    if horizLen <= 0 then return nil end
+    return Vector(gunPos[1] + aimRel[1], gunPos[2] + aimRel[2],
+        gunPos[3] + math.tan(elevation) * horizLen)
+end
+
+-- Keep build state explicit.  PBNC must distinguish a temporary table rebuild from a genuine
+-- ballistic rejection; treating both as "not accepting" loses a valid mission while the gun warms up.
+local function arraysReady()
+    return not GEN_BUILDING and COEFFS ~= nil and D_MAX > 0
+end
+
+local function arrayStatus()
+    if muzzleVelocity <= 0 then return false, "ballistic arrays waiting for muzzle velocity" end
+    if GEN_BUILDING then return false, "ballistic arrays building" end
+    if not arraysReady() then return false, "ballistic arrays not ready" end
+    return true, "ballistic arrays ready"
+end
+
+local function notifyArraysBuilt()
+    local gunName = isValid(I.Gun) and I.Gun:acfName() or "gun"
+    for i = 1, #ARRAY_BUILD_LISTENERS do
+        pcall(ARRAY_BUILD_LISTENERS[i], #DATASET, #HIGH_DATASET, D_MAX, HIGH_D_MAX, gunName)
+    end
+end
+
+-- Return the projectile's vertical error and flight time when it crosses the target's horizontal
+-- range. `aimRel` carries moving-platform lead; `targetRel` remains the actual world target that the
+-- shell must reach. This is deliberately trace-free: arcHitsClear remains the one terrain pass.
+local function highArcHeightError(gunPos, aimRel, targetRel, shooterVel, elevation, stepSize)
+    local targetHoriz = math.sqrt(targetRel[1] * targetRel[1] + targetRel[2] * targetRel[2])
+    local aimHoriz = math.sqrt(aimRel[1] * aimRel[1] + aimRel[2] * aimRel[2])
+    if targetHoriz <= 0 or aimHoriz <= 0 then return nil, nil end
+
+    local targetDir = Vector(targetRel[1] / targetHoriz, targetRel[2] / targetHoriz, 0)
+    local cosElev = math.cos(elevation)
+    local aimDir = Vector(aimRel[1] / aimHoriz * cosElev, aimRel[2] / aimHoriz * cosElev,
+        math.sin(elevation))
+    local pos = gunPos + aimDir * MUZZLE_DIST
+    local vel = aimDir * (muzzleVelocity * U) + (shooterVel or ZERO_VEC)
+    local time = 0
+    local prevPos = pos
+    local prevTime = 0
+    local prevAlong = (pos - gunPos):dot(targetDir)
+
+    while time < MAX_TIME do
+        local speed = vel:getLength()
+        if speed <= 0 then break end
+
+        local dt = math.min(stepSize or TIME_STEP, MAX_TIME - time)
+        local dragNum = (dragCoef * speed * speed) / 40
+        dragNum = math.min(dragNum * dt, speed * 0.9)
+
+        prevPos = pos
+        prevTime = time
+        pos = pos + vel * dt
+        vel = vel + G * dt - vel:getNormalized() * dragNum
+        time = time + dt
+
+        local along = (pos - gunPos):dot(targetDir)
+        if along >= targetHoriz then
+            local span = along - prevAlong
+            if math.abs(span) <= 1e-6 then return nil, nil end
+            local frac = (targetHoriz - prevAlong) / span
+            local hitPos = prevPos + (pos - prevPos) * frac
+            local hitTime = prevTime + (time - prevTime) * frac
+            return hitPos[3] - (gunPos[3] + targetRel[3]), hitTime
+        end
+        prevAlong = along
     end
 
-    if futureRel[3] >= 0 then
-        return gunPos + Vector(0, 0, 10000)
+    return nil, nil
+end
+
+local function directHighArcShot(gunPos, aimRel, targetRel, shooterVel, seedAngle)
+    local aimHoriz = math.sqrt(aimRel[1] * aimRel[1] + aimRel[2] * aimRel[2])
+    if aimHoriz <= 0 then return nil, 0 end
+
+    -- With no descending-table seed yet, start at the 45-degree high-arc boundary.  It is the
+    -- maximum-range point of the lob branch; starting at 67 degrees can already fall short of a
+    -- reachable target, making highArcHeightError return nil before the bracketing pass can climb
+    -- to the true high solution.
+    local elevation = HIGH_DIRECT_MIN_ANGLE
+    if seedAngle and seedAngle > 0 then
+        elevation = math.atan((aimRel[3] + math.tan(seedAngle) * aimHoriz) / aimHoriz)
     end
-    return gunPos + Vector(0, 0, -10000)
+    elevation = clampValue(elevation, HIGH_DIRECT_MIN_ANGLE, HIGH_DIRECT_MAX_ANGLE)
+
+    for _ = 1, HIGH_DIRECT_REFINES do
+        local err, tta = highArcHeightError(gunPos, aimRel, targetRel, shooterVel, elevation)
+        if err == nil then break end
+        if math.abs(err) <= HIGH_DIRECT_EPS_Z then return elevation, tta end
+
+        local probe = clampValue(elevation + HIGH_DIRECT_STEP, HIGH_DIRECT_MIN_ANGLE, HIGH_DIRECT_MAX_ANGLE)
+        local probeErr = highArcHeightError(gunPos, aimRel, targetRel, shooterVel, probe)
+        if probeErr == nil then
+            probe = clampValue(elevation - HIGH_DIRECT_STEP, HIGH_DIRECT_MIN_ANGLE, HIGH_DIRECT_MAX_ANGLE)
+            probeErr = highArcHeightError(gunPos, aimRel, targetRel, shooterVel, probe)
+        end
+        local slope = probeErr and (probeErr - err) / (probe - elevation) or 0
+        if math.abs(slope) <= 1e-6 then break end
+        local nextElevation = elevation - err / slope
+        if nextElevation < HIGH_DIRECT_MIN_ANGLE or nextElevation > HIGH_DIRECT_MAX_ANGLE then break end
+        elevation = nextElevation
+    end
+
+    -- A poor/missing table seed must never choose the scan direction. Walk down from the elevation
+    -- ceiling instead: `nil` means that very-steep shot falls short horizontally, which is the high
+    -- side of a valid lob. The first negative/nil -> positive transition is the steepest root.
+    local high = HIGH_DIRECT_MAX_ANGLE
+    local highErr, highTta = highArcHeightError(
+        gunPos, aimRel, targetRel, shooterVel, high, HIGH_DIRECT_COARSE_STEP
+    )
+    local low, lowErr, lowTta = nil, nil, 0
+    for _ = 1, HIGH_DIRECT_SCAN_STEPS do
+        local nextLow = clampValue(high - HIGH_DIRECT_SCAN_STEP, HIGH_DIRECT_MIN_ANGLE, high)
+        if nextLow == high then break end
+        local nextErr, nextTta = highArcHeightError(
+            gunPos, aimRel, targetRel, shooterVel, nextLow, HIGH_DIRECT_COARSE_STEP
+        )
+        if nextErr ~= nil and nextErr >= 0 and (highErr == nil or highErr <= 0) then
+            low, lowErr, lowTta = nextLow, nextErr, nextTta
+            break
+        end
+        high, highErr, highTta = nextLow, nextErr, nextTta
+    end
+    if low == nil then return nil, 0 end
+
+    -- Turn a non-crossing upper endpoint into a numeric negative endpoint before secant refinement.
+    -- This is bounded and only happens for close lobs near vertical (for example the 249 m 105mm case).
+    for _ = 1, HIGH_DIRECT_NIL_REFINES do
+        if highErr ~= nil then break end
+        local mid = (low + high) * 0.5
+        local midErr, midTta = highArcHeightError(
+            gunPos, aimRel, targetRel, shooterVel, mid, HIGH_DIRECT_COARSE_STEP
+        )
+        if midErr == nil then
+            high = mid
+        elseif midErr >= 0 then
+            low, lowErr, lowTta = mid, midErr, midTta
+        else
+            high, highErr, highTta = mid, midErr, midTta
+        end
+    end
+    if highErr == nil then return nil, 0 end
+
+    -- Coarse integration only chose the branch. Re-evaluate its endpoints at TIME_STEP before
+    -- secant refinement so the final aim is faithful to the same integrator used by clearance.
+    lowErr, lowTta = highArcHeightError(gunPos, aimRel, targetRel, shooterVel, low)
+    highErr, highTta = highArcHeightError(gunPos, aimRel, targetRel, shooterVel, high)
+    for _ = 1, HIGH_DIRECT_NIL_REFINES do
+        if highErr ~= nil then break end
+        local mid = (low + high) * 0.5
+        local midErr, midTta = highArcHeightError(gunPos, aimRel, targetRel, shooterVel, mid)
+        if midErr == nil then
+            high = mid
+        elseif midErr >= 0 then
+            low, lowErr, lowTta = mid, midErr, midTta
+        else
+            high, highErr, highTta = mid, midErr, midTta
+        end
+    end
+    if lowErr == nil or highErr == nil or lowErr < 0 or highErr > 0 then return nil, 0 end
+
+    local bestAngle, bestErr, bestTta = low, math.abs(lowErr), lowTta
+    for _ = 1, HIGH_DIRECT_ROOT_REFINES do
+        local denom = math.abs(lowErr) + math.abs(highErr)
+        local candidate = denom > 1e-6
+            and (low * math.abs(highErr) + high * math.abs(lowErr)) / denom
+            or (low + high) * 0.5
+        local err, tta = highArcHeightError(gunPos, aimRel, targetRel, shooterVel, candidate)
+        if err == nil then
+            high = candidate
+        elseif math.abs(err) < bestErr then
+            bestAngle, bestErr, bestTta = candidate, math.abs(err), tta
+            if bestErr <= HIGH_DIRECT_EPS_Z then return bestAngle, bestTta end
+            if err >= 0 then
+                low, lowErr, lowTta = candidate, err, tta
+            else
+                high, highErr, highTta = candidate, err, tta
+            end
+        elseif err >= 0 then
+            low, lowErr, lowTta = candidate, err, tta
+        else
+            high, highErr, highTta = candidate, err, tta
+        end
+    end
+
+    return bestAngle, bestTta
 end
 
 -- Can the turret physically elevate to this high-arc aim from the base's CURRENT rotation? Source
@@ -472,53 +668,50 @@ end
 
 local function solveStaticHighArc(base, targetPos)
     if not VALIDGUN or not isValid(I.Gun) then
-        return targetPos, targetPos, 0
+        return targetPos, targetPos, 0, "no valid gun"
     end
     if not base or not base:isValid() then
-        return targetPos, targetPos, 0
+        return targetPos, targetPos, 0, "no valid base"
     end
 
     local gun = I.Gun
     local gunPos = getGunReferencePos(gun)
     if gunPos == nil then
-        return targetPos, targetPos, 0
+        return targetPos, targetPos, 0, "no gun reference position"
     end
 
     local shooterVel = getInheritedVelocity(gun)
-    local futureRel = targetPos - gunPos
-    local tta, angle = highArcShotForDistance(getEffectiveBallisticDistance(futureRel, 0))
+    local targetRel = targetPos - gunPos
+    local tta, seedAngle = highArcShotForDistance(getEffectiveBallisticDistance(targetRel, 0))
+    local futureRel = targetRel
+    local elevation = nil
 
-    if tta <= 0 then
-        return targetPos, targetPos, 0
-    end
-
-    for _ = 1, 2 do
-        futureRel = targetPos - gunPos - shooterVel * tta
-        local effectiveDistance = getEffectiveBallisticDistance(futureRel, tta)
-        local nextTta, nextAngle = highArcShotForDistance(effectiveDistance)
-        if nextTta <= 0 then break end
-        angle = nextAngle
-        if math.abs(nextTta - tta) <= INTERCEPT_TIME_EPS then
-            tta = nextTta
-            break
+    -- A stationary emplacement needs one solve. Only a genuinely moving firing platform gets the
+    -- second lead/refine pass, avoiding a duplicate long-flight integration burst for PBNC artillery.
+    local solvePasses = shooterVel:getLengthSqr() > 1 and 2 or 1
+    for _ = 1, solvePasses do
+        if tta > 0 then
+            futureRel = targetRel - shooterVel * inheritedDriftTime(tta)
+            local _, nextSeed = highArcShotForDistance(getEffectiveBallisticDistance(futureRel, tta))
+            if nextSeed > 0 then seedAngle = nextSeed end
         end
-        tta = nextTta
+        elevation, tta = directHighArcShot(gunPos, futureRel, targetRel, shooterVel, seedAngle)
+        if elevation == nil or tta <= 0 then return targetPos, targetPos, 0, "unreachable" end
     end
 
-    futureRel = targetPos - gunPos - shooterVel * tta
-    local aimPos = buildAimPosAtAngle(gunPos, futureRel, angle)
+    local aimPos = buildAimPosAtElevation(gunPos, futureRel, elevation)
 
     if not hasVecValue(aimPos) then
-        return targetPos, targetPos, 0
+        return targetPos, targetPos, 0, "unreachable"
     end
 
     -- Reject the arc if the turret can't elevate that steeply given the base's current tilt: the
     -- shell would fall short. tta=0 makes solveStaticClear/CFBA_CanHit report it as no-solution.
     if not highArcElevationReachable(base, gunPos, aimPos) then
-        return targetPos, targetPos, 0
+        return targetPos, targetPos, 0, "elevation limit"
     end
 
-    return targetPos, aimPos, tta
+    return targetPos, aimPos, tta, "clear"
 end
 
 -- Walk the shell arc ONCE (same integrator as the dataset build, in 3D with the inherited velocity)
@@ -574,8 +767,8 @@ end
 local function arcFailPhrase(label, why)
     if why == "blocked" then return label .. " blocked by terrain" end
     if why == "short" then return label .. " falls short" end
-    if why == "not built" then return label .. " not available" end
     if why == "unreachable" then return label .. " unreachable" end
+    if why == "elevation limit" then return label .. " exceeds turret elevation limit" end
     if why == "nodir" then return label .. " degenerate" end
     return label .. " has no solution"
 end
@@ -593,6 +786,11 @@ local function solveStaticClear(base, targetPos)
     if not VALIDGUN or not isValid(gun) or not base or not base:isValid()
         or not hasVecValue(targetPos) then
         return targetPos, targetPos, 0, targetPos, false, 0, "no valid gun/base/target"
+    end
+
+    local ready, readinessReason = arrayStatus()
+    if not ready then
+        return targetPos, targetPos, 0, targetPos, false, 0, readinessReason
     end
 
     local now = timer.curtime()
@@ -620,8 +818,8 @@ local function solveStaticClear(base, targetPos)
         if lowOk then
             pred, aim, tta = lPred, lAim, lTta
         else
-            local hPred, hAim, hTta = solveStaticHighArc(base, targetPos)
-            local highOk, highWhy = false, (HIGH_D_MAX <= 0) and "not built" or "unreachable"
+            local hPred, hAim, hTta, highWhy = solveStaticHighArc(base, targetPos)
+            local highOk = false
             if hTta > 0 and hasVecValue(hAim) then
                 highOk, highWhy = arcHitsClear(gunPos, hAim, shooterVel, hTta, targetPos)
             end
@@ -701,6 +899,7 @@ local function finishDataset()
         " highPts=", #HIGH_DATASET)
 
     fitCurve()
+    if arraysReady() then notifyArraysBuilt() end
     return DATASET
 end
 
@@ -993,20 +1192,50 @@ function CFBA_SetGun(value)
     initGun(value)
 end
 
+function CFBA_BeginFrame(now, gun, base)
+    MerysBallisticsKernel.beginFrame(now, gun, base)
+end
+
+-- Solver entry points own their frame freshness. PBNC invokes them independently of the controller's
+-- output cadence, so callers must never need to remember a separate frame-preparation call.
+local function beginSolveFrame(base)
+    MerysBallisticsKernel.beginFrame(timer.curtime(), I.Gun, base)
+end
+
 function CFBA_SetDebug(on)
     DEBUG_ENABLED = (on and true) or false
     dprint("CFBA_SetDebug: DEBUG_ENABLED=", DEBUG_ENABLED)
 end
 
+-- Public state/callback contract for controllers.  The scalars intentionally avoid an allocation on
+-- a 20 Hz control path; listeners are called only once per completed table build.
+function CFBA_GetArrayStatus()
+    local ready, reason = arrayStatus()
+    return ready, GEN_BUILDING, #DATASET, #HIGH_DATASET, D_MAX, HIGH_D_MAX, reason
+end
+
+function CFBA_OnArraysBuilt(fn)
+    if type(fn) ~= "function" then return false end
+    ARRAY_BUILD_LISTENERS[#ARRAY_BUILD_LISTENERS + 1] = fn
+    if arraysReady() then
+        local gunName = isValid(I.Gun) and I.Gun:acfName() or "gun"
+        pcall(fn, #DATASET, #HIGH_DATASET, D_MAX, HIGH_D_MAX, gunName)
+    end
+    return true
+end
+
 function CFBA_SolveStatic(base, targetPos)
+    beginSolveFrame(base)
     return solveStaticIntercept(base, targetPos or ZERO_VEC)
 end
 
 function CFBA_SolveStaticHigh(base, targetPos)
+    beginSolveFrame(base)
     return solveStaticHighArc(base, targetPos or ZERO_VEC)
 end
 
 function CFBA_SolveStaticClear(base, targetPos)
+    beginSolveFrame(base)
     return solveStaticClear(base, targetPos or ZERO_VEC)
 end
 
@@ -1022,11 +1251,9 @@ end
 function CFBA_CanHit(base, targetPos)
     if not (base and base:isValid()) then return false, "no valid base" end
     if not targetPos then return false, "no target position" end
-    if D_MAX <= 0 then
-        if muzzleVelocity <= 0 then return false, "ballistic table not built (gun reports no muzzle velocity)" end
-        if GEN_BUILDING then return false, "ballistic table still building" end
-        return false, "ballistic table not built"
-    end
+    beginSolveFrame(base)
+    local ready, readinessReason = arrayStatus()
+    if not ready then return false, readinessReason end
     local off = targetPos - base:getPos()
     off:setZ(0)
     local d = off:getLength()

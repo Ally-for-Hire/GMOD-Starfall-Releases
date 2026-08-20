@@ -11,8 +11,12 @@ updateInputs("Aimer:ENTITY HitPos:VECTOR R:NORMAL TargetPos:VECTOR LeadPos:VECTO
 unnetworkInputs(true)
 updateOutputs("GunTarget:VECTOR")
 
+local CHIP = chip()
 DT = game.getTickInterval()
 ROTATE_SPEED = Angle(240) * DT * 5
+local NEGATE_ROTATE_SPEED = Angle(-ROTATE_SPEED.pitch, -ROTATE_SPEED.yaw, -ROTATE_SPEED.roll)
+local ZERO_VECTOR = Vector()
+local ZERO_ANGLE = Angle()
 MAX_ELEVATION = 75
 MAX_DEPRESSION = 10
 LOCK_DISTANCE = 100000
@@ -21,13 +25,13 @@ KP = 450
 KI = 15
 KD = 40
 
-_abs = math.abs
+math_abs = math.abs
 
 Gun = nil
 Inertia = Angle()
 Integral = Angle()
 TurretLocked = true
-LockedPos = chip():worldToLocal(chip():getPos() + chip():getForward() * LOCK_DISTANCE)
+LockedPos = CHIP:worldToLocal(CHIP:getPos() + CHIP:getForward() * LOCK_DISTANCE)
 LastLockValue = 0
 LockInitialized = false
 
@@ -41,10 +45,6 @@ end
 
 local function zeroRoll(ang)
     return Angle(ang.pitch, ang.yaw, 0)
-end
-
-local function negateAngle(ang)
-    return Angle(-ang.pitch, -ang.yaw, -ang.roll)
 end
 
 local function updateGunState(value)
@@ -65,7 +65,7 @@ local function getHoldAimPos(currentGun)
     if currentGun and currentGun:isValid() then
         return getGunOrigin(currentGun) + currentGun:getForward() * LOCK_DISTANCE
     end
-    return chip():getPos() + chip():getForward() * LOCK_DISTANCE
+    return CHIP:getPos() + CHIP:getForward() * LOCK_DISTANCE
 end
 
 local function getUnlockedTargetSnapshot(currentGun)
@@ -103,7 +103,7 @@ local function getTargetSnapshot(currentGun)
 end
 
 local function captureLockPos(currentGun)
-    LockedPos = chip():worldToLocal(getHoldAimPos(currentGun))
+    LockedPos = CHIP:worldToLocal(getHoldAimPos(currentGun))
     LockInitialized = true
 end
 
@@ -127,8 +127,8 @@ hook.add("tick", "main", function()
         updateGunState(InputValues.Aimer)
     end
     if not Gun or not Gun:isValid() or Gun:isFrozen() then
-        Integral = Angle()
-        Outputs.GunTarget:update(Vector())
+        Integral = ZERO_ANGLE
+        Outputs.GunTarget:update(ZERO_VECTOR)
         return
     end
     if TurretLocked and not LockInitialized then
@@ -140,12 +140,12 @@ hook.add("tick", "main", function()
 
     local toTarget = aimPos - getGunOrigin(Gun)
     if not hasVectorValue(toTarget) then
-        Integral = Angle()
+        Integral = ZERO_ANGLE
         return
     end
 
     local gunAng = toTarget:getAngle()
-    local chipAngs = chip():localToWorldAngles(Angle())
+    local chipAngs = CHIP:localToWorldAngles(ZERO_ANGLE)
     local chipPitch = chipAngs.pitch
     local relPitch = gunAng.pitch > 90 and -(360 - gunAng.pitch) or gunAng.pitch
     relPitch = math.clamp(relPitch, -MAX_ELEVATION + chipPitch, MAX_DEPRESSION + chipPitch)
@@ -153,17 +153,17 @@ hook.add("tick", "main", function()
 
     local force = zeroRoll(Gun:worldToLocalAngles(gunAng))
 
-    if _abs(force.yaw) > 45 then
+    if math_abs(force.yaw) > 45 then
         force.pitch = 0
         Integral = Angle()
-    elseif _abs(force.pitch) + _abs(force.yaw) < 5 then
+    elseif math_abs(force.pitch) + math_abs(force.yaw) < 5 then
         Integral = Integral + force
-        Integral = clampAngle(Integral, negateAngle(ROTATE_SPEED), ROTATE_SPEED)
+        Integral = clampAngle(Integral, NEGATE_ROTATE_SPEED, ROTATE_SPEED)
     else
         Integral = Angle()
     end
 
-    force = clampAngle(force, negateAngle(ROTATE_SPEED), ROTATE_SPEED)
+    force = clampAngle(force, NEGATE_ROTATE_SPEED, ROTATE_SPEED)
 
     local angVel = zeroRoll(Gun:getAngleVelocityAngle())
     local output = force * KP + Integral * KI - angVel * KD

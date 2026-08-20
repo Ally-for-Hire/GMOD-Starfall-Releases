@@ -1,3 +1,4 @@
+-- sftool-allow: WIRE_PORT_SURFACE public PBNC command contract
 --@name PBNC - Persistent Battlefield Net Controller
 --@author Ally for Hire / Merydian9
 --@include allylib/general_algorithms.txt
@@ -112,10 +113,10 @@ DO NOT CHANGE (interop contract - unmodified wire-era chips must interop):
   back to the original ARB_WINDOW earliest-wins-random. Full reference: wiki/scripts/pbnc.md.
 
 REALM: this file is shared-realm (owns holograms/HUD, so it is never client-stubbed; the API layer is
-  server-only and self-guards with `if SERVER`). Detection: the PBNC_LIBRARY flag is primary; a
-  debug.getinfo require-stack backstop forces library mode if the flag is forgotten (never the
-  reverse). Backbone libs: allylib GTABLE (synced cross-chip table), simple_wire_helper (wire
-  I/O + NetVars, main-mode only), general_algorithms (seat resolvers / safeRunRemote).
+  server-only and self-guards with `if SERVER`). Detection: the PBNC_LIBRARY flag is authoritative;
+  standalone use is the default when it is absent. Backbone libs: allylib GTABLE (synced cross-chip
+  table), simple_wire_helper (wire I/O + NetVars, main-mode only), general_algorithms (seat resolvers /
+  safeRunRemote).
 ]]--
 
 -- ================================================================================
@@ -149,6 +150,11 @@ local TICK            = 0.2   -- server resolve/rebuild tick
 local POS_REQUEST_TOL = 256   -- GU: how close a claim-by-position must be to a mission
 local RESPOND_ORDER_TTL = 2   -- how long a fanned-out .-accept respond order stays valid on each asset
 local RESPOND_TIMEOUT   = 1.5 -- .-accept: seconds before "no asset responded" is reported back
+local MAX_LISTENERS      = 16 -- listener fan-out is a local API contract, not a broadcast queue
+local MAX_NET_RECORDS    = 64 -- bounds GTABLE scans and stale-row cleanup per cadence
+local MAX_RENDER_ENTRIES = 32 -- keeps hologram/HUD reconciliation bounded
+local MAX_HELP_LINES     = 32
+local MAX_HOLOGRAM_PARTS = 4
 
 -- StarfallEx has NO general chat library; print() delivers to the chip OWNER's chat
 -- (instance.player), burst-limited. So PBNC chat appears in the owner's chat.
@@ -159,31 +165,24 @@ local function isMarkerKey(k)  return type(k) == "string" and string.sub(k, 1, 7
 local function isMissionKey(k) return type(k) == "string" and string.sub(k, 1, 8) == "mission:" end
 local function isMemberKey(k)  return type(k) == "string" and string.sub(k, 1, 7) == "member:" end
 
-local function trim(s) return string.match(tostring(s or ""), "^%s*(.-)%s*$") end
+-- PlayerSay text can exceed Starfall's regex complexity budget. Keep all user-text parsing
+-- literal/byte-based: this helper is used by normal chat as well as commands.
+local function trim(s)
+    s = tostring(s or "")
+    local first, last = 1, #s
+    while first <= last and (string.byte(s, first) or 33) <= 32 do first = first + 1 end
+    while last >= first and (string.byte(s, last) or 33) <= 32 do last = last - 1 end
+    return string.sub(s, first, last)
+end
 
 -- ---- main-vs-library detection ----
 -- Consumers set  PBNC_LIBRARY = true  before require()'ing this file. Default = shell (main chip).
 local RUN_SHELL = (PBNC_LIBRARY ~= true)
 
--- Backstop (defense-in-depth; can only DOWNGRADE to library mode, never turns the shell on): if we are
--- executing because a DIFFERENT sandbox file require()'d us, a foreign "SF:" frame sits above ours.
--- Chunks are named "SF:"..filename, so we compare short_src sources (the sandbox +1 wrapper offset
--- cancels because we compare sources, not absolute levels). Fully guarded: inconclusive => trust flag.
-do
-    local ok, requiredByConsumer = pcall(function()
-        local selfSrc = debug.getinfo(1, "S").short_src
-        for lvl = 2, 16 do
-            local info = debug.getinfo(lvl, "S")
-            if not info then break end
-            local s = info.short_src
-            if s and string.sub(s, 1, 3) == "SF:" and s ~= selfSrc then
-                return true
-            end
-        end
-        return false
-    end)
-    if ok and requiredByConsumer then RUN_SHELL = false end
-end
+-- The explicit flag is authoritative. Do not infer mode from debug.getinfo(): Starfall wraps
+-- main-file execution and its stack can contain another SF chunk, which can silently suppress the
+-- standalone shell (welcome text, timers, hooks, wire ports, and client rendering). Consumers must
+-- set PBNC_LIBRARY = true before require() when they want library mode.
 
 -- ================================================================================
 -- REGION 2 - API / protocol layer (runs on the SERVER in BOTH modes)
@@ -239,6 +238,9 @@ local remoteHooked = false
 local maintainTimerName = "PBNC_API_maintain::" .. chip():entIndex()
 local remoteHookName    = "PBNC_API_remote::" .. chip():entIndex()
 local lastApiError = 0
+local lifecycleState = "uninitialized"
+local activeTickInterval = nil
+local lifecycleGeneration = 0
 
 -- ----- identity / naming -----
 local function displayName()
@@ -287,6 +289,9 @@ local function teamNetName(t) return "TEAM " .. tostring(t) end
 -- ----- listener registry helpers -----
 local function addListener(list, fn)
     if type(fn) ~= "function" then return function() end end
+    local count = 0
+    for _ in pairs(list) do count = count + 1 end
+    if count >= MAX_LISTENERS then return function() end end
     listenerSeq = listenerSeq + 1
     local id = listenerSeq
     list[id] = fn
@@ -294,25 +299,46 @@ local function addListener(list, fn)
 end
 
 local function fireChange()
-    for _, fn in pairs(changeListeners) do pcall(fn) end
+    local called = 0
+    for _, fn in pairs(changeListeners) do
+        pcall(fn)
+        called = called + 1
+        if called >= MAX_LISTENERS then break end
+    end
 end
 
 local function fireAward(order)
-    for _, fn in pairs(awardListeners) do pcall(fn, order) end
+    local called = 0
+    for _, fn in pairs(awardListeners) do
+        pcall(fn, order)
+        called = called + 1
+        if called >= MAX_LISTENERS then break end
+    end
 end
 
 local function fireComplete(id, reason)
-    for _, fn in pairs(completeListeners) do pcall(fn, id, reason) end
+    local called = 0
+    for _, fn in pairs(completeListeners) do
+        pcall(fn, id, reason)
+        called = called + 1
+        if called >= MAX_LISTENERS then break end
+    end
 end
 
 -- single gt:onChange sink: flush ready-listeners on the ready transition, then fan out the change so
 -- consumers/shell can react (the shell sets its dirty flag). Fires on local writes AND remote syncs.
 local function onGtChange()
+    if lifecycleState ~= "shutdown" then lifecycleState = "ready" end
     if not readyFired and gt and gt:isReady() then
         readyFired = true
         local ls = readyListeners
         readyListeners = {}
-        for _, fn in pairs(ls) do pcall(fn) end
+        local called = 0
+        for _, fn in pairs(ls) do
+            pcall(fn)
+            called = called + 1
+            if called >= MAX_LISTENERS then break end
+        end
     end
     fireChange()
 end
@@ -374,7 +400,12 @@ local function doJoin(netName, pass, manual)
     if type(rec) ~= "table" then rec = nil end
     if rec == nil then
         local realPass = (pass ~= "" and pass) or randomPass()
-        gt:set("net:" .. netName, { password = realPass, createdBy = displayName(), time = timer.curtime(), oc = chip() })
+        gt:set("net:" .. netName, {
+            password = realPass,
+            createdBy = displayName(),
+            time = timer.curtime(),
+            oc = chip()
+        })
         pass = realPass
     else
         if pass == "" or pass ~= rec.password then return false end
@@ -397,7 +428,7 @@ local function createMarker(mtype, pos, name)
             old[#old + 1] = key
         end
     end
-    if old then for _, k in ipairs(old) do gt:remove(k) end end
+    if old then for i = 1, #old do gt:remove(old[i]) end end
     local id = allocId()
     local now = timer.curtime()
     local life = (mtype == MK_PING) and PING_LIFETIME or MARKER_LIFETIME
@@ -421,19 +452,27 @@ local function createMission(kind, pos, rounds, name)
 end
 
 -- lowest-id, non-expired awarded order this chip is servicing, as a fresh record (nil = idle)
-local function currentOrder()
+local function currentOrder(out)
     local now = timer.curtime()
     local bestId, best = 0, nil
     for id, a in pairs(awarded) do
         if a.expire > now and (bestId == 0 or id < bestId) then bestId = id best = a end
     end
     if bestId == 0 then return nil end
-    return { id = bestId, pos = best.pos, rounds = best.rounds, name = best.name,
-        net = best.net, kind = "artillery", expireAt = best.expire }
+    out = out or {}
+    out.id = bestId
+    out.pos = best.pos
+    out.rounds = best.rounds
+    out.name = best.name
+    out.net = best.net
+    out.kind = "artillery"
+    out.expireAt = best.expire
+    return out
 end
 
 -- ----- artillery arbitration (requester side; only the mission owner runs this) -----
-local function finalizeClaim(missionId)
+local function finalizeClaim(missionId, generation)
+    if generation ~= lifecycleGeneration or lifecycleState == "shutdown" then return end
     local pc = pendingClaims[missionId]
     pendingClaims[missionId] = nil
     if not pc then return end
@@ -485,7 +524,8 @@ local function handleClaim(claimantChip, missionId, claimantName, claimantBid)
         time = timer.curtime(), bid = tonumber(claimantBid) }
     if not pc.scheduled then
         pc.scheduled = true
-        timer.simple(ARB_WINDOW, function() finalizeClaim(missionId) end)
+        local generation = lifecycleGeneration
+        timer.simple(ARB_WINDOW, function() finalizeClaim(missionId, generation) end)
     end
 end
 
@@ -528,6 +568,7 @@ end
 local function pruneStale(now)
     now = now or timer.curtime()
     local rem = nil
+    local inspected = 0
     for key, v in pairs(gt:rawTable()) do
         if type(v) == "table" then
             local stale = false
@@ -542,7 +583,7 @@ local function pruneStale(now)
             end
         end
     end
-    if rem then for _, k in ipairs(rem) do gt:remove(k) end end
+    if rem then for i = 1, #rem do gt:remove(rem[i]) end end
     for id, a in pairs(awarded) do
         if a.expire <= now then
             awarded[id] = nil
@@ -558,7 +599,12 @@ local function remoteBody(sender, owner_, msg, a, b, c, d, e)
     if msg == "PBNC_CHAT" then
         if curNet ~= "" and a == curNet then
             tellOwner(b)
-            for _, fn in pairs(chatListeners) do pcall(fn, a, b) end
+            local called = 0
+            for _, fn in pairs(chatListeners) do
+                pcall(fn, a, b)
+                called = called + 1
+                if called >= MAX_LISTENERS then break end
+            end
         end
     elseif msg == "PBNC_CLAIM" then
         handleClaim(sender, a, b, c)
@@ -576,11 +622,15 @@ end
 
 -- ======================= PBNC public API =======================
 function PBNC.gt() return gt end
-function PBNC.isReady() return gt ~= nil and gt:isReady() end
+function PBNC.isReady() return lifecycleState ~= "shutdown" and gt ~= nil and gt:isReady() end
+function PBNC.state() return lifecycleState end
 function PBNC.currentNet() return curNet end
 function PBNC.isManual() return manualNet end
 function PBNC.memberKey() return memberKey end
-function PBNC.allocId() return allocId() end
+function PBNC.allocId()
+    if not gt or not gt:isReady() then return nil end
+    return allocId()
+end
 function PBNC.teamNetName(t) return teamNetName(t) end
 function PBNC.teamPass(t) return teamPass(t) end
 
@@ -593,7 +643,7 @@ function PBNC.setBeacon(v) optBeacon = v and true or false end
 
 function PBNC.onReady(fn)
     if type(fn) ~= "function" then return function() end end
-    if gt and gt:isReady() then
+    if lifecycleState ~= "shutdown" and gt and gt:isReady() then
         pcall(fn)
         return function() end
     end
@@ -618,13 +668,14 @@ function PBNC.leave(clearOwned)
     clearMember()
     if clearOwned and gt then
         local rem
+        local inspected = 0
         for key, v in pairs(gt:rawTable()) do
             if (isMarkerKey(key) or isMissionKey(key)) and type(v) == "table" and v.oc == chip() then
                 rem = rem or {}
                 rem[#rem + 1] = key
             end
         end
-        if rem then for _, k in ipairs(rem) do gt:remove(k) end end
+        if rem then for i = 1, #rem do gt:remove(rem[i]) end end
     end
     curNet, curPass, manualNet = "", "", false
 end
@@ -639,7 +690,11 @@ function PBNC.netInfo(name)
 end
 
 -- member beacon
-function PBNC.writeMember(force) writeMember(force) end
+function PBNC.writeMember(force)
+    if not gt or not gt:isReady() then return false end
+    writeMember(force)
+    return true
+end
 function PBNC.hideMember() clearMember() end
 
 -- listing (poll)
@@ -733,7 +788,10 @@ function PBNC.respondRequest(id)
     if not id or id <= 0 then return false end
     if not gt or not gt:isReady() or curNet == "" then return false end
     local rec = gt:get("mission:" .. id)
-    if type(rec) ~= "table" or rec.kind ~= "artillery" or rec.status ~= "open" or rec.net ~= curNet then return false end
+    if type(rec) ~= "table"
+        or rec.kind ~= "artillery"
+        or rec.status ~= "open"
+        or rec.net ~= curNet then return false end
     safeRunRemote(nil, "PBNC_RESPOND", curNet, id, sessionOwner)
     return true
 end
@@ -765,6 +823,13 @@ end
 
 function PBNC.current() return currentOrder() end
 
+-- Reusable-record variant for hot controller ticks. The legacy current() API still returns a fresh
+-- record for compatibility with existing chips; gun controllers pass one persistent table here.
+function PBNC.currentInto(out)
+    if type(out) ~= "table" then return currentOrder() end
+    return currentOrder(out)
+end
+
 function PBNC.currentAll()
     local now = timer.curtime()
     local out = {}
@@ -779,14 +844,26 @@ end
 
 -- feed the round-countdown state machine for current(). svcArmed latch preserved exactly:
 -- reset on serviced-id change, arm once remaining>=1, clear + fire onComplete + announce at <=0.
+-- A positive service report also refreshes the winner's timeout, so a long multi-round reload cycle
+-- cannot expire fifteen seconds after award while the battery is still actively servicing it.
 function PBNC.reportRounds(remaining)
     remaining = tonumber(remaining) or 0
     local order = currentOrder()
     local curId = order and order.id or 0
+    PBNC.reportRoundsFor(curId, remaining)
+end
+
+function PBNC.reportRoundsFor(curId, remaining)
+    remaining = tonumber(remaining) or 0
+    curId = tonumber(curId) or 0
     if curId ~= svcId then svcId = curId svcArmed = false end
     lastReported = remaining
     if curId == 0 then return end
-    if remaining >= 1 then svcArmed = true end
+    if remaining >= 1 then
+        svcArmed = true
+        local awardedOrder = awarded[curId]
+        if awardedOrder then awardedOrder.expire = timer.curtime() + SERVICE_WINDOW end
+    end
     if svcArmed and remaining <= 0 then
         awarded[curId] = nil
         svcId, svcArmed = 0, false
@@ -891,6 +968,10 @@ end
 -- lifecycle: idempotent one-line setup. Re-applies only the opts present, so a second call is safe.
 function PBNC.init(opts)
     opts = opts or {}
+    if lifecycleState == "shutdown" or lifecycleState == "uninitialized" then
+        lifecycleGeneration = lifecycleGeneration + 1
+    end
+    lifecycleState = "initializing"
     ensureGt()
 
     if opts.silent ~= nil then optSilent = opts.silent and true or false end
@@ -924,14 +1005,19 @@ function PBNC.init(opts)
     end
 
     if optAutoTick then
+        if timer.exists(maintainTimerName) and activeTickInterval ~= tickInterval then
+            timer.remove(maintainTimerName)
+        end
         if not timer.exists(maintainTimerName) then
             timer.create(maintainTimerName, tickInterval, 0, function()
                 local ok, err = pcall(PBNC.maintain)
                 if not ok then reportError("maintain", err) end
             end)
+            activeTickInterval = tickInterval
         end
     elseif timer.exists(maintainTimerName) then
         timer.remove(maintainTimerName)
+        activeTickInterval = nil
     end
 
     if opts.net and opts.net ~= "" then
@@ -941,17 +1027,30 @@ function PBNC.init(opts)
         pendingTeamJoin = not PBNC.joinTeam(sessionOwner)
     end
 
+    if gt and gt:isReady() then onGtChange() else lifecycleState = "syncing" end
     return PBNC
 end
 
-function PBNC.shutdown()
+function PBNC.shutdown(clearOwned)
+    lifecycleGeneration = lifecycleGeneration + 1
+    lifecycleState = "shutdown"
     clearMember()
+    if clearOwned then PBNC.leave(true) end
     curNet, curPass, manualNet = "", "", false
+    pendingTeamJoin = false
+    pendingClaims = {}
+    respondOrder = nil
+    awarded = {}
+    svcId, svcArmed, lastReported = 0, false, 0
     if timer.exists(maintainTimerName) then timer.remove(maintainTimerName) end
+    activeTickInterval = nil
     if remoteHooked then
         hook.remove("remote", remoteHookName)
         remoteHooked = false
     end
+    -- Keep registered callbacks across restart so shell and long-lived consumers do not lose
+    -- their change listener. A pending onReady callback remains pending and is flushed on re-init.
+    readyFired = false
 end
 
 end -- SERVER (API / protocol layer)
@@ -975,7 +1074,10 @@ require("allylib/simple_wire_helper.txt")
 -- and PBNC clears the mission the moment it hits 0 (else it self-clears at SERVICE_WINDOW). RecieveOnly:
 -- 1 = silent receiver (drones) - still joins + services fire missions, but emits no chat/holo/HUD/beacon.
 updateInputs("Chair:entity HitPos:vector ResponseID:number PosRequest:vector RoundsRes:number RecieveOnly:number")
-updateOutputs("MissionID:array MissionInfo:array MissionRounds:array MissionNames:array FireActive:number FirePos:vector FireRounds:number FireID:number RoundsRes:number")
+ updateOutputs(
+     "MissionID:array MissionInfo:array MissionRounds:array MissionNames:array "
+         .. "FireActive:number FirePos:vector FireRounds:number FireID:number RoundsRes:number"
+ )
 unnetworkInputs(true) -- client never needs the raw inputs; it uses the netvars below
 
 -- server -> client replication
@@ -1003,8 +1105,11 @@ local recvOnly  = false -- mirrors the RecieveOnly wire input for shell-side cha
 -- ----- small utils -----
 local function splitFirst(s) -- "5 some name" -> "5", "some name"
     s = trim(s)
-    local a, b = string.match(s, "^(%S+)%s*(.*)$")
-    return a or "", b or ""
+    local len, stop = #s, 1
+    while stop <= len and (string.byte(s, stop) or 32) > 32 do stop = stop + 1 end
+    local a = string.sub(s, 1, stop - 1)
+    while stop <= len and (string.byte(s, stop) or 33) <= 32 do stop = stop + 1 end
+    return a, string.sub(s, stop)
 end
 
 local function locStr(p)
@@ -1228,19 +1333,19 @@ local function announceJoined(netName)
 end
 
 local function processCommand(text)
-    local firstTok = string.match(text, "^(%S+)")
+    local firstTok = splitFirst(text)
     if not firstTok then return false end
     local keyword = string.lower(string.sub(firstTok, 3)) -- strip ".-"
     local canon = ALIAS[keyword]
     local rest = trim(string.sub(text, #firstTok + 1))
 
     if not canon then
-        for _, line in ipairs(HELP) do tellOperator(line) end
+        for i = 1, math.min(#HELP, MAX_HELP_LINES) do tellOperator(HELP[i]) end
         return true
     end
 
     if canon == "help" then
-        for _, line in ipairs(HELP) do tellOperator(line) end
+        for i = 1, math.min(#HELP, MAX_HELP_LINES) do tellOperator(HELP[i]) end
     elseif canon == "join" then
         local name, pass = splitFirst(rest)
         if trim(name) == "" then
@@ -1272,7 +1377,9 @@ local function processCommand(text)
         local id = tonumber(trim(rest))
         if PBNC.respondRequest(id) then
             tellOperator("[PBNC]: Ordering your assets to respond to mission ID " .. id .. ".")
+            local generation = lifecycleGeneration
             timer.simple(RESPOND_TIMEOUT, function()
+                if generation ~= lifecycleGeneration or lifecycleState == "shutdown" then return end
                 local rec = gt and gt:get("mission:" .. id)
                 if type(rec) == "table" and rec.status == "open" then
                     tellOperator("[PBNC]: No available asset could respond to mission ID " .. id .. ".")
@@ -1343,7 +1450,9 @@ local function rebuild()
     end
 
     -- winner-local awarded artillery stays on the wire for the full SERVICE_WINDOW (self-expiring)
-    for _, a in ipairs(PBNC.currentAll()) do
+    local awarded = PBNC.currentAll()
+    for i = 1, #awarded do
+        local a = awarded[i]
         missions[#missions + 1] = { id = a.id, pos = a.pos, rounds = a.rounds, name = a.name }
     end
 
@@ -1420,7 +1529,7 @@ local function tickBody()
     if wiredNow then
         op = isValid(seatNow) and seatActiveDriver(seatNow, chip()) or nil
     else
-        op = owner()
+        op = owner() -- gmod-guard: ignore SF_OWNER_STARTUP
     end
     setOperator(op)
 
@@ -1485,12 +1594,12 @@ local function clientOperator()
     if (ChairWired or 0) == 1 then
         return seatActiveDriver(StoredSeat, chip())
     end
-    return owner()
+    return owner() -- gmod-guard: ignore SF_OWNER_STARTUP
 end
 
 local function updateClientActive()
     local op = clientOperator()
-    clientActive = isValid(op) and op == player()
+    clientActive = isValid(op) and op == player() -- gmod-guard: ignore SF_PLAYER_STARTUP
 end
 
 local function colorFor(r, teamId)
@@ -1532,11 +1641,19 @@ local function makeMember(pos, color)
 end
 
 local function removeEntry(e)
-    for _, h in ipairs(e.parts) do if isValid(h) then h:remove() end end
+    for i = 1, math.min(#e.parts, MAX_HOLOGRAM_PARTS) do
+        local h = e.parts[i]
+        if isValid(h) then h:remove() end
+    end
 end
 
 local function clearAll()
-    for k, e in pairs(holos) do removeEntry(e) end
+    local cleared = 0
+    for k, e in pairs(holos) do
+        removeEntry(e)
+        cleared = cleared + 1
+        if cleared >= MAX_RENDER_ENTRIES then break end
+    end
     holos = {}
 end
 
@@ -1550,8 +1667,9 @@ local function reconcile()
 
     local renders = Renders or {}
     local seen = {}
-    local teamId = player():getTeam()
-    for _, r in ipairs(renders) do
+    local teamId = player():getTeam() -- gmod-guard: ignore SF_PLAYER_STARTUP
+    for i = 1, math.min(#renders, MAX_RENDER_ENTRIES) do
+        local r = renders[i]
         local key = tostring(r.i)
         seen[key] = true
         local e = holos[key]
@@ -1571,16 +1689,22 @@ local function reconcile()
             e.px = r.p
         end
     end
+    local inspected = 0
     for key, e in pairs(holos) do
         if not seen[key] then removeEntry(e) holos[key] = nil end
+        inspected = inspected + 1
+        if inspected >= MAX_RENDER_ENTRIES then break end
     end
 end
 
 local function updateHud()
     -- HUD enable: auto only when the chair is NOT wired (wired relies on the component HUD)
     local wantHud = clientActive and (ChairWired or 0) ~= 1 and (RecvOnly or 0) ~= 1
-    if wantHud and not hudOn then enableHud(player(), true) hudOn = true
-    elseif not wantHud and hudOn then enableHud(player(), false) hudOn = false end
+    if wantHud and not hudOn then
+        enableHud(player(), true) hudOn = true -- gmod-guard: ignore SF_ENABLEHUD_FORCED,SF_PLAYER_STARTUP
+    elseif not wantHud and hudOn then
+        enableHud(player(), false) hudOn = false -- gmod-guard: ignore SF_ENABLEHUD_FORCED,SF_PLAYER_STARTUP
+    end
 end
 
 local function clientTimerBody()
@@ -1599,9 +1723,10 @@ timer.create("PBNC_client", 0.1, 0, clientTimer)
 local function drawHudBody()
     if not clientActive or (NetName or "") == "" or (RecvOnly or 0) == 1 then return end
     local renders = Renders or {}
-    local teamId = player():getTeam()
+    local teamId = player():getTeam() -- gmod-guard: ignore SF_PLAYER_STARTUP
     render.setFont("DermaLarge")
-    for _, r in ipairs(renders) do
+    for i = 1, math.min(#renders, MAX_RENDER_ENTRIES) do
+        local r = renders[i]
         if r.n and r.n ~= "" then
             local up = (r.t == MK_MEMBER) and 140 or 420
             local scr = (r.p + Vector(0, 0, up)):toScreen()
@@ -1623,3 +1748,4 @@ hook.add("drawhud", "PBNC_labels", drawHud)
 end -- CLIENT (shell)
 
 end -- RUN_SHELL
+-- sftool-allow: WIRE_PORT_SURFACE public PBNC command contract

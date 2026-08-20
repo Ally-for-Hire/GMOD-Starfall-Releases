@@ -1,0 +1,107 @@
+--@name PBNC Producer Adapter
+--@author Ally for Hire / Merydian9
+--@include allylib/simple_wire_helper.txt
+--@include pbnc_network_controller.txt
+--@server
+
+-- A deliberately narrow bridge for E2/Wire producers. Existing PBNC shell users do not need this.
+-- Required inputs: Action, Position, Send. Text and Value are optional conveniences.
+-- Send is transactional: one rising edge submits one action, and holding it does not repeat.
+-- Action: 1 attack, 2 defend, 3 ping, 4 artillery, 5 ordinance, 6 team chat.
+
+PBNC_LIBRARY = true
+require("allylib/simple_wire_helper.txt")
+require("pbnc_network_controller.txt")
+PBNC.init({ silent = true, announce = false, beacon = false })
+
+updateInputs("Action:number Position:vector Send:number Text:string Value:number")
+updateOutputs("ResultID:number ResultCode:number ErrorCode:number Ready:number")
+unnetworkInputs(true)
+
+local lastSend = 0
+local lastSubmitTime = -1e9
+local resultId = 0
+local resultCode = 0
+local errorCode = 0
+ResultID, ResultCode, ErrorCode, Ready = 0, 0, 0, 0
+
+local function publish(code, id, err)
+    resultId = id or 0
+    resultCode = code
+    errorCode = err or 0
+    ResultID = resultId
+    ResultCode = resultCode
+    ErrorCode = errorCode
+end
+
+local function finite(value)
+    return value == value and math.abs(value) < 1e9
+end
+
+local function validPosition(pos)
+    return pos and finite(pos.x) and finite(pos.y) and finite(pos.z) and pos:getLength() > 0
+end
+
+local function submit()
+    local rawAction = tonumber(Action)
+    local pos = Position
+    local value = tonumber(Value) or 0
+    if not finite(rawAction) or not finite(value) then
+        publish(0, 0, 2) -- non-finite argument
+        return
+    end
+    local action = math.floor(rawAction)
+    local text = string.sub(tostring(Text or ""), 1, 128)
+    local now = timer.curtime()
+    if now - lastSubmitTime < 0.1 then
+        publish(0, 0, 5) -- producer rate limit
+        return
+    end
+    lastSubmitTime = now
+    if not PBNC.isReady() or PBNC.currentNet() == "" then
+        publish(0, 0, 1) -- not ready / not joined
+        return
+    end
+    if action < 1 or action > 6 then
+        publish(0, 0, 2) -- invalid action
+        return
+    end
+    if action <= 5 and not validPosition(pos) then
+        publish(0, 0, 3) -- position required
+        return
+    end
+
+    local id
+    if action == 1 then
+        id = PBNC.markAttack(pos, text ~= "" and text or "Attack")
+    elseif action == 2 then
+        id = PBNC.markDefend(pos, text ~= "" and text or "Defend")
+    elseif action == 3 then
+        id = PBNC.markPing(pos, text ~= "" and text or "Ping")
+    elseif action == 4 then
+        id = PBNC.requestArtillery(math.min(1000, math.max(1, math.floor(value))),
+            text ~= "" and text or "Artillery", pos)
+    elseif action == 5 then
+        id = PBNC.requestOrdinance(text ~= "" and text or "Ordinance", pos)
+    else
+        id = PBNC.chat(text) and 1 or nil
+    end
+    if id then
+        publish(1, type(id) == "number" and id or 0, 0)
+    else
+        publish(0, 0, 4) -- PBNC rejected the action
+    end
+end
+
+local function onSend(value)
+    local send = tonumber(value) or 0
+    if not finite(send) then lastSend = 0 return end
+    if send ~= 0 and lastSend == 0 then submit() end
+    lastSend = send
+end
+
+inputClk("Send", onSend)
+
+timer.create("PBNC_ProducerAdapterReady", 0.2, 0, function()
+    Ready = PBNC.isReady() and PBNC.currentNet() ~= "" and 1 or 0
+end)
