@@ -1,0 +1,847 @@
+--@name Holographic Gyro Aimer
+--@author Ally for Hire / Merydian9
+--@server
+-- sftool-allow: STYLE_TOP_LEVEL_STATE_CASE forward-declared callbacks preserve the chip's local layout
+-- sftool-allow: HOT_PATH_ALLOCATION Angle values are required by hologram transform setters
+-- sftool-allow: STYLE_DEFAULT_STATE_OVER_RETURN nil LastHitPos distinguishes the first real HitPos from Vector(0,0,0)
+-- sftool-allow: FUNCTION_TOO_LARGE cadence-ordered applyAim/rebuild preserve the established HGA layout
+
+-- CONSTANTS
+local INPUT_NAMES = {
+    "Active", "Reset", "Gun", "Base", "HAxis", "VAxis", "HitPos",
+    "AimSpeed", "AimAcceleration", "MinElevation", "MaxElevation", "MinBearing", "MaxBearing"
+}
+local INPUT_TYPES = {
+    "NORMAL", "NORMAL", "ENTITY", "ENTITY", "ENTITY", "ENTITY", "VECTOR",
+    "NORMAL", "NORMAL", "NORMAL", "NORMAL", "NORMAL", "NORMAL"
+}
+
+local SELF = chip()
+local PREF = "HGA_"
+local DIAG_TAG = "[" .. SELF:entIndex() .. "] "
+local HOLO_MODEL = "models/editor/axis_helper.mdl"
+local HOLO_SCALE = Vector(0.3, 0.3, 0.3)
+-- DEBUG: show the control holos as colored axis gizmos to see what each axis is doing.
+-- HAxis (yaw) = red, VAxis (pitch) = green, Gun carrier = blue. Set false in production.
+local DEBUG_HOLOS = false
+local DEBUG_HOLO_SCALE = Vector(2, 2, 2)
+local DEFAULT_MIN_ELEVATION = -85
+-- High-arc artillery: the lead computer generates arcs up to 89 deg (MAX_GEN_ANGLE), so the actuator
+-- must be able to physically slew there or steep auto-fire solutions fall short. atan2 pitch (line
+-- ~185) is singularity-free; 89 stays clear of the 90 deg tan() blowup in the ballistic solver. The
+-- MaxElevation wire input still overrides this default when a turret is physically more limited.
+local DEFAULT_MAX_ELEVATION = 89
+local DEFAULT_MIN_BEARING = -180
+local DEFAULT_MAX_BEARING = 180
+local DEFAULT_AIM_SPEED = 120
+-- HitPos is an authoritative world-space command from the gun controller. Do not extrapolate it
+-- here: the controller may already have applied ballistic lead, and a second prediction would
+-- double-lead moving targets. HGA stability comes from re-solving against the current frame.
+local TARGET_POS_EPS_SQ = 1
+-- Match HGG5's current-orientation heading solve: target direction is expressed in the current
+-- chip-local gun pose before deriving its yaw/pitch correction. The acceleration-limited slew is
+-- the only smoothing layer; there is no target filter or target-rate feed-forward.
+local ANGLE_UPDATE_EPS = 0.01
+local AIM_SEED_DISTANCE = 80000
+local ZERO_VEC = Vector()
+local SOLVE_MAX_DT = 0.05
+-- Reuse the transported command for small frame deltas; retain a full correction
+-- solve on meaningful movement so sub-turret correction remains intact.
+local TRANSPORT_RESOLVE_INTERVAL = 0.05
+local TRANSPORT_FRAME_DELTA_DEG = 0.5
+-- Set true temporarily to print a one-shot command decomposition when an axis is moving away from
+-- its HGG command. It is off in production and adds no hot-path work while off.
+-- Temporary diagnostic: emits one compact line only while an axis is commanded away from its error.
+local DEBUG_FRAME_TRACE = false
+-- The gun's authored default pose relative to Base is the aiming frame. This keeps the yaw/pitch
+-- axes correct when a baseplate's own model angles are skewed. Parented props do not expose an
+-- independent physical velocity, so that frame stays parented to Base for hull stabilization.
+
+-- TopLevelVariables
+local Active, Reset = 0, 0
+local Gun, Base, HAxis, VAxis = SELF, SELF, SELF, SELF
+local HitPos = ZERO_VEC
+local AimSpeed, AimAcceleration = 0, 0
+local MinElevation, MaxElevation, MinBearing, MaxBearing = 0, 0, 0, 0
+local HitPosConnected = false
+local AimSpeedConnected, AimAccelerationConnected = false, false
+local MinElevationConnected, MaxElevationConnected = false, false
+local MinBearingConnected, MaxBearingConnected = false, false
+local GunHolo, VAxisHolo, HAxisHolo
+local Parented = {}
+local RigReady = false
+local RigFrame = SELF
+local MountFrame = nil
+local GunHomeLocalPos = ZERO_VEC
+local MountReplacementPending = false
+local AimWorldPos = nil
+local LastHitPos = nil
+local HomeHAxisLocalAng = Angle()
+local HomeVAxisLocalAng = Angle()
+local HomeHAxisPitch, HomeHAxisYaw, HomeHAxisRoll = 0, 0, 0
+local HomeVAxisPitch, HomeVAxisYaw, HomeVAxisRoll = 0, 0, 0
+local LimitMinElevation = DEFAULT_MIN_ELEVATION
+local LimitMaxElevation = DEFAULT_MAX_ELEVATION
+local LimitMinBearing = DEFAULT_MIN_BEARING
+local LimitMaxBearing = DEFAULT_MAX_BEARING
+local LimitAimSpeed = DEFAULT_AIM_SPEED
+local LimitAimAcceleration = DEFAULT_AIM_SPEED
+local CurrentBearing = 0
+local CurrentElevation = 0
+local BearingVelocity = 0
+local ElevationVelocity = 0
+local LastHAxisPitch, LastHAxisYaw, LastHAxisRoll
+local LastVAxisPitch, LastVAxisYaw, LastVAxisRoll
+local ThinkHookActive = false
+local LastSolveTime = 0
+local TraceFramePitch, TraceFrameYaw, TraceFrameRoll
+local TraceOriginX, TraceOriginY, TraceOriginZ
+local TraceTargetX, TraceTargetY, TraceTargetZ
+local TraceBearing, TraceElevation
+local TraceReported = false
+local LastStateTraceTime = -1e9
+local AimGeneration = 0
+local LastSolvedAimGeneration = -1
+local LastSolvedBearing, LastSolvedElevation
+local LastTransportResolveTime = -1e9
+local LastTransportFramePitch, LastTransportFrameYaw, LastTransportFrameRoll
+-- A stationary MT-7 can leave Active high while its target, frame, and actuator state are
+-- unchanged.  Keep the think hook available for motion, but skip the repeated trig/entity
+-- work until one of those inputs actually changes.
+local LastQuietGeneration = -1
+local LastQuietFramePitch, LastQuietFrameYaw, LastQuietFrameRoll
+local LastQuietOriginX, LastQuietOriginY, LastQuietOriginZ
+
+-- Local function instantiations and cached globals
+local math_abs = math.abs
+local Angle = Angle
+local math_atan2 = math.atan2
+local math_clamp = math.clamp
+local math_cos = math.cos
+local math_deg = math.deg
+local hologram_create = hologram.create
+local isValid = isValid
+local math_max = math.max
+local math_min = math.min
+local math_normalizeAngle = math.normalizeAngle
+local math_rad = math.rad
+local math_sin = math.sin
+local math_sqrt = math.sqrt
+local printSizeLeft = printSizeLeft
+local hook_add = hook.add
+local hook_remove = hook.remove
+local timer_curtime = timer.curtime
+local timer_create = timer.create
+local wire_adjustInputs = wire.adjustInputs
+local wire_self = wire.self
+
+local tickAim = function() end
+local applyAim = function() end
+local resetAim = function() end
+local sampleAim = function() end
+local rebuild = function() end
+local scheduleRebuild = function() end
+local refreshLimitsFromInput = function() end
+local detachTrackedEntitiesOnRemoved = function() end
+local handleInput = function() end
+local updateActivityHooks = function() end
+local updateAimPoint = function() end
+local projectAimPoint = function() return nil end
+local wired = function() return false end
+local rigFrame = function() return SELF end
+local directionToLocalXYZ = function() return 0, 0, 0 end
+local solveAimCommand = function() return nil, nil end
+local traceFrameCommand = function() end
+local aimOrigin = function() return SELF:getPos() end
+local makeHolo = function() end
+local detachEntities = function() end
+local refreshLimits = function() end
+local captureHome = function() end
+local seedForwardAim = function() end
+local setHAxisLocalAngles = function() end
+local setVAxisLocalAngles = function() end
+local stepAxis = function(current) return current, 0 end
+
+wire_adjustInputs(INPUT_NAMES, INPUT_TYPES)
+local WireSelf = wire_self()
+
+-- Main functions and hooks
+tickAim = function()
+    if (Reset or 0) ~= 0 then
+        resetAim()
+        return
+    end
+
+    if (Active or 0) == 0 or not AimWorldPos then return end
+
+    local now = timer_curtime()
+    local dt = now - LastSolveTime
+    LastSolveTime = now
+    if dt > SOLVE_MAX_DT then
+        dt = SOLVE_MAX_DT
+    end
+    if dt <= 0 then return end
+    applyAim(dt, now)
+end
+
+applyAim = function(dt, now)
+    if not RigReady then return end
+
+    if not isValid(RigFrame) then RigFrame = SELF end
+    local frameAng = isValid(HAxisHolo) and HAxisHolo:getAngles() or RigFrame:getAngles()
+    local targetPos = projectAimPoint()
+    if not targetPos then return end
+
+    local origin = aimOrigin()
+
+    if LastQuietGeneration == AimGeneration and
+        LastQuietFramePitch == frameAng.pitch and LastQuietFrameYaw == frameAng.yaw and
+        LastQuietFrameRoll == frameAng.roll and LastQuietOriginX == origin.x and
+        LastQuietOriginY == origin.y and LastQuietOriginZ == origin.z and
+        BearingVelocity == 0 and ElevationVelocity == 0 then
+        return
+    end
+
+    local targetBearing, targetElevation = solveAimCommand(
+        frameAng.pitch, frameAng.yaw, frameAng.roll,
+        origin.x, origin.y, origin.z, targetPos.x, targetPos.y, targetPos.z,
+        CurrentBearing, CurrentElevation
+    )
+    if not targetBearing then
+        return
+    end
+
+    -- Preserve the world ray across hull/root motion immediately. Only transport a command
+    -- when the accepted HitPos has not changed; real target movement remains on stepAxis.
+    local limitedBearing = LimitMaxBearing - LimitMinBearing < 359.999
+    local bearingSaturated = limitedBearing and (
+        targetBearing == LimitMinBearing or targetBearing == LimitMaxBearing or
+        LastSolvedBearing == LimitMinBearing or LastSolvedBearing == LimitMaxBearing
+    )
+    local elevationSaturated =
+        targetElevation == LimitMinElevation or targetElevation == LimitMaxElevation or
+        LastSolvedElevation == LimitMinElevation or LastSolvedElevation == LimitMaxElevation
+    local canTransport = LastSolvedAimGeneration == AimGeneration
+        and LastSolvedBearing and not bearingSaturated and not elevationSaturated
+    if canTransport then
+        local transportedBearing = CurrentBearing + math_normalizeAngle(targetBearing - LastSolvedBearing)
+        if limitedBearing then
+            CurrentBearing = math_clamp(transportedBearing, LimitMinBearing, LimitMaxBearing)
+        else
+            CurrentBearing = math_normalizeAngle(transportedBearing)
+        end
+        CurrentElevation = CurrentElevation + (targetElevation - LastSolvedElevation)
+        CurrentElevation = math_clamp(CurrentElevation, LimitMinElevation, LimitMaxElevation)
+        local frameDelta = math_max(
+            LastTransportFramePitch and math_abs(frameAng.pitch - LastTransportFramePitch)
+                or TRANSPORT_FRAME_DELTA_DEG,
+            LastTransportFrameYaw
+                and math_abs(math_normalizeAngle(frameAng.yaw - LastTransportFrameYaw))
+                or TRANSPORT_FRAME_DELTA_DEG,
+            LastTransportFrameRoll
+                and math_abs(math_normalizeAngle(frameAng.roll - LastTransportFrameRoll))
+                or TRANSPORT_FRAME_DELTA_DEG
+        )
+        if now - LastTransportResolveTime >= TRANSPORT_RESOLVE_INTERVAL
+            or frameDelta >= TRANSPORT_FRAME_DELTA_DEG then
+            targetBearing, targetElevation = solveAimCommand(
+                frameAng.pitch, frameAng.yaw, frameAng.roll,
+                origin.x, origin.y, origin.z, targetPos.x, targetPos.y, targetPos.z,
+                CurrentBearing, CurrentElevation
+            )
+            if not targetBearing then return end
+            LastTransportResolveTime = now
+        else
+            targetBearing, targetElevation = transportedBearing, CurrentElevation
+        end
+    end
+    LastSolvedAimGeneration = AimGeneration
+    LastSolvedBearing, LastSolvedElevation = targetBearing, targetElevation
+    LastTransportFramePitch, LastTransportFrameYaw, LastTransportFrameRoll =
+        frameAng.pitch, frameAng.yaw, frameAng.roll
+
+    if DEBUG_FRAME_TRACE then
+        traceFrameCommand(
+            frameAng, origin, targetPos, CurrentBearing, CurrentElevation,
+            targetBearing, targetElevation, dt
+        )
+        local now = timer_curtime()
+        if now - LastStateTraceTime >= 0.25 and printSizeLeft() >= 512 then
+            local gunTarget = GunHolo:worldToLocal(targetPos)
+            local gunFlat = math_sqrt(gunTarget.x * gunTarget.x + gunTarget.y * gunTarget.y)
+            local gunYawError = math_deg(math_atan2(gunTarget.y, gunTarget.x))
+            local gunPitchError = math_deg(math_atan2(gunTarget.z, gunFlat))
+            local realYawError, realPitchError = 0, 0
+            if wired(Gun) then
+                local realTarget = Gun:worldToLocal(targetPos)
+                local realFlat = math_sqrt(realTarget.x * realTarget.x + realTarget.y * realTarget.y)
+                realYawError = math_deg(math_atan2(realTarget.y, realTarget.x))
+                realPitchError = math_deg(math_atan2(realTarget.z, realFlat))
+            end
+            print(
+                PREF .. DIAG_TAG .. "STATE fp=" .. frameAng.pitch .. " fy=" .. frameAng.yaw ..
+                " fr=" .. frameAng.roll ..
+                " cb=" .. CurrentBearing .. " tb=" .. targetBearing .. " bv=" .. BearingVelocity ..
+                " ce=" .. CurrentElevation .. " te=" .. targetElevation .. " ev=" .. ElevationVelocity ..
+                " gy=" .. gunYawError .. " gp=" .. gunPitchError ..
+                " ry=" .. realYawError .. " rp=" .. realPitchError
+            )
+            LastStateTraceTime = now
+        end
+    end
+
+    local bearing
+    bearing, BearingVelocity = stepAxis(
+        CurrentBearing, targetBearing, BearingVelocity, dt, LimitMinBearing, LimitMaxBearing
+    )
+    CurrentBearing = bearing
+
+    local hAxisLocalYaw = HomeHAxisYaw + bearing
+    setHAxisLocalAngles(HomeHAxisPitch, hAxisLocalYaw, HomeHAxisRoll)
+
+    local elevation
+    elevation, ElevationVelocity = stepAxis(
+        CurrentElevation, targetElevation, ElevationVelocity, dt,
+        LimitMinElevation, LimitMaxElevation
+    )
+    CurrentElevation = elevation
+
+    setVAxisLocalAngles(HomeVAxisPitch - elevation, HomeVAxisYaw, HomeVAxisRoll)
+
+    LastQuietGeneration = AimGeneration
+    LastQuietFramePitch, LastQuietFrameYaw, LastQuietFrameRoll = frameAng.pitch, frameAng.yaw, frameAng.roll
+    LastQuietOriginX, LastQuietOriginY, LastQuietOriginZ = origin.x, origin.y, origin.z
+
+end
+
+resetAim = function()
+    if not RigReady then return end
+
+    setHAxisLocalAngles(HomeHAxisPitch, HomeHAxisYaw, HomeHAxisRoll)
+    setVAxisLocalAngles(HomeVAxisPitch, HomeVAxisYaw, HomeVAxisRoll)
+
+    CurrentBearing = 0
+    CurrentElevation = 0
+    BearingVelocity = 0
+    ElevationVelocity = 0
+    LastSolvedAimGeneration = -1
+    LastSolvedBearing, LastSolvedElevation = nil, nil
+    LastTransportResolveTime = -1e9
+    LastTransportFramePitch, LastTransportFrameYaw, LastTransportFrameRoll = nil, nil, nil
+    LastQuietGeneration = -1
+    TraceFramePitch = nil
+    TraceReported = false
+end
+
+sampleAim = function()
+    if (Active or 0) == 0 or (Reset or 0) ~= 0 then return end
+    updateAimPoint()
+end
+
+rebuild = function()
+    local gunOk = wired(Gun)
+    local vAxisOk = wired(VAxis)
+    local hAxisOk = wired(HAxis)
+    -- Keep the real turret-ring parent captured before HGA takes control. The seed gun angle
+    -- carries its authored Base-relative orientation; the ring remains the motion parent.
+    local findMount = function(ent)
+        if not ent then return nil end
+        local candidate = ent:getParent()
+        local directParent = candidate
+        while isValid(candidate) do
+            if candidate == SELF or candidate == Gun or candidate == HAxis or candidate == VAxis or
+                candidate == HAxisHolo or candidate == VAxisHolo or candidate == GunHolo then
+                return nil
+            end
+            candidate = candidate:getParent()
+        end
+        return isValid(directParent) and directParent or nil
+    end
+    local mountCandidate = findMount(hAxisOk and HAxis or nil) or
+        findMount(vAxisOk and VAxis or nil) or findMount(gunOk and Gun or nil)
+    local sameManagedRig = (hAxisOk and HAxis:getParent() == VAxisHolo) or
+        (vAxisOk and VAxis:getParent() == GunHolo) or (gunOk and Gun:getParent() == GunHolo)
+    local oldMountFrame = MountFrame
+    if mountCandidate then
+        MountFrame = mountCandidate
+        if not gunOk and (MountFrame ~= oldMountFrame or MountReplacementPending) then
+            GunHomeLocalPos = ZERO_VEC
+        end
+    elseif MountReplacementPending and not sameManagedRig then
+        MountFrame = nil
+        GunHomeLocalPos = ZERO_VEC
+    elseif not isValid(MountFrame) then
+        MountFrame = nil
+    end
+    MountReplacementPending = false
+
+    detachEntities()
+    refreshLimits()
+
+    local seedEnt = (gunOk and Gun) or (vAxisOk and VAxis) or (hAxisOk and HAxis) or SELF
+    RigFrame = rigFrame()
+    local seedAng = seedEnt:getAngles()
+    -- SELF is physically parented to the normal turret ring in this build. It is therefore the
+    -- authoritative motion parent; Base is an orientation reference only and must not detach the
+    -- controlled sub-turret from the chip's moving parent chain.
+    local frameParent = SELF
+    local framePos = frameParent:getPos()
+    local hAxisPos = (hAxisOk and HAxis or seedEnt):getPos()
+    local vAxisPos = (vAxisOk and VAxis or seedEnt):getPos()
+    local gunPos = (gunOk and Gun or seedEnt):getPos()
+
+    -- Keep the first existing holo as the static gun-frame carrier. Reusing the three-holo chain
+    -- avoids adding a fourth parent level to already nested sub-turrets.
+    HAxisHolo = makeHolo(
+        HAxisHolo,
+        framePos,
+        seedAng
+    )
+    VAxisHolo = makeHolo(
+        VAxisHolo,
+        hAxisPos,
+        seedAng
+    )
+    GunHolo = makeHolo(
+        GunHolo,
+        vAxisPos,
+        seedAng
+    )
+
+    -- Parent the holo skeleton root-to-leaf, then reapply each saved world pose. The explicit
+    -- pose writes make every child offset deterministic even when a rebuild starts mid-parent-chain.
+    HAxisHolo:setParent(frameParent)
+    HAxisHolo:setPos(framePos)
+    HAxisHolo:setAngles(seedAng)
+    VAxisHolo:setParent(HAxisHolo)
+    VAxisHolo:setPos(hAxisPos)
+    VAxisHolo:setAngles(seedAng)
+    GunHolo:setParent(VAxisHolo)
+    GunHolo:setPos(vAxisPos)
+    GunHolo:setAngles(seedAng)
+
+    Parented = {}
+    if hAxisOk then
+        HAxis:setParent(VAxisHolo)
+        Parented[#Parented + 1] = HAxis
+    end
+    if vAxisOk then
+        VAxis:setParent(GunHolo)
+        Parented[#Parented + 1] = VAxis
+    end
+    if gunOk then
+        Gun:setParent(GunHolo)
+        Parented[#Parented + 1] = Gun
+        GunHomeLocalPos = GunHolo:worldToLocal(Gun:getMassCenterW())
+    end
+
+    if DEBUG_HOLOS then
+        HAxisHolo:setScale(DEBUG_HOLO_SCALE)
+        VAxisHolo:setScale(DEBUG_HOLO_SCALE)
+        GunHolo:setScale(DEBUG_HOLO_SCALE)
+        HAxisHolo:setColor4Part(255, 220, 60, 255)
+        VAxisHolo:setColor4Part(255, 60, 60, 255)
+        GunHolo:setColor4Part(60, 255, 60, 255)
+    end
+
+    -- A delayed DupeFinished/rewire rebuild recreates the holos from their current world pose.
+    -- Always recapture that pose as home: retaining a previous home alongside newly rebuilt holos
+    -- mixes two coordinate frames and can leave the gun settled at a constant side offset.
+    captureHome()
+    CurrentBearing = 0
+    CurrentElevation = 0
+    BearingVelocity = 0
+    ElevationVelocity = 0
+    LastSolvedAimGeneration = -1
+    LastSolvedBearing, LastSolvedElevation = nil, nil
+    LastTransportResolveTime = -1e9
+    LastTransportFramePitch, LastTransportFrameYaw, LastTransportFrameRoll = nil, nil, nil
+    TraceFramePitch = nil
+    TraceReported = false
+    RigReady = true
+    LastHAxisPitch = nil
+    LastVAxisPitch = nil
+
+    if not AimWorldPos then
+        seedForwardAim(seedEnt)
+    end
+
+    updateActivityHooks()
+end
+
+scheduleRebuild = function()
+    -- Entity wires and DupeFinished arrive as a short burst during spawn/paste. Reusing one named
+    -- timer resets its deadline, so the expensive three-holo parent-chain rebuild runs once after
+    -- the burst instead of once per Gun/Base/HAxis/VAxis event.
+    timer_create(PREF.."DeferredRebuild", 0.05, 1, rebuild)
+end
+
+refreshLimitsFromInput = function()
+    refreshLimits()
+    -- A changed limit can change the solve result without any hull motion. Do not classify
+    -- that command jump as frame transport; it must go through the configured slew path.
+    LastSolvedAimGeneration = -1
+    LastSolvedBearing, LastSolvedElevation = nil, nil
+end
+
+detachTrackedEntitiesOnRemoved = function()
+    detachEntities(true)
+end
+
+updateActivityHooks = function()
+    local shouldTick = (Reset or 0) ~= 0 or ((Active or 0) ~= 0 and AimWorldPos ~= nil)
+    if shouldTick then
+        if not ThinkHookActive then
+            LastSolveTime = timer_curtime()
+            hook_add("think", PREF.."ApplyStabilizedAim", tickAim)
+            ThinkHookActive = true
+        end
+    elseif ThinkHookActive then
+        hook_remove("think", PREF.."ApplyStabilizedAim")
+        ThinkHookActive = false
+    end
+end
+
+handleInput = function(name, value)
+    local connected = WireSelf:isWired(name) == true
+
+    if name == "Active" then
+        Active = value or 0
+        sampleAim()
+        updateActivityHooks()
+    elseif name == "Reset" then
+        Reset = value or 0
+        tickAim()
+        updateActivityHooks()
+    elseif name == "Gun" then
+        local newGun = connected and value or SELF
+        MountReplacementPending = MountReplacementPending or (newGun ~= Gun and wired(newGun))
+        Gun = newGun
+        scheduleRebuild()
+    elseif name == "Base" then
+        Base = connected and value or SELF
+        scheduleRebuild()
+    elseif name == "HAxis" then
+        local newHAxis = connected and value or SELF
+        MountReplacementPending = MountReplacementPending or (newHAxis ~= HAxis and wired(newHAxis))
+        HAxis = newHAxis
+        scheduleRebuild()
+    elseif name == "VAxis" then
+        local newVAxis = connected and value or SELF
+        MountReplacementPending = MountReplacementPending or (newVAxis ~= VAxis and wired(newVAxis))
+        VAxis = newVAxis
+        scheduleRebuild()
+    elseif name == "HitPos" then
+        HitPosConnected = connected
+        HitPos = connected and value or ZERO_VEC
+        if connected then
+            updateAimPoint()
+        elseif not connected then
+            LastHitPos = nil
+        end
+    elseif name == "AimSpeed" then
+        AimSpeedConnected = connected
+        AimSpeed = value or 0
+        refreshLimitsFromInput()
+    elseif name == "AimAcceleration" then
+        AimAccelerationConnected = connected
+        AimAcceleration = value or 0
+        refreshLimitsFromInput()
+    elseif name == "MinElevation" then
+        MinElevationConnected = connected
+        MinElevation = value or 0
+        refreshLimitsFromInput()
+    elseif name == "MaxElevation" then
+        MaxElevationConnected = connected
+        MaxElevation = value or 0
+        refreshLimitsFromInput()
+    elseif name == "MinBearing" then
+        MinBearingConnected = connected
+        MinBearing = value or 0
+        refreshLimitsFromInput()
+    elseif name == "MaxBearing" then
+        MaxBearingConnected = connected
+        MaxBearing = value or 0
+        refreshLimitsFromInput()
+    end
+end
+
+hook_add("input", PREF.."HandleInput", handleInput)
+hook_add("DupeFinished", PREF.."RebuildHologramRigAfterDupe", scheduleRebuild)
+scheduleRebuild()
+hook_add("Removed", PREF.."DetachTrackedEntitiesOnRemoved", detachTrackedEntitiesOnRemoved)
+
+-- Helpers
+wired = function(ent)
+    return isValid(ent) and ent ~= SELF
+end
+
+rigFrame = function()
+    -- HGA has an explicit Base port because a sub-turret's hull transform need not be the
+    -- processor's transform. Do not root into any entity that HGA itself parents, which would
+    -- create a parent cycle; otherwise the wired Base is the stabilization frame.
+    if wired(Base) and Base ~= Gun and Base ~= HAxis and Base ~= VAxis then
+        return Base
+    end
+    return SELF
+end
+
+aimOrigin = function()
+    if wired(Gun) then return Gun:getMassCenterW() end
+    if RigReady then
+        if isValid(GunHolo) then return GunHolo:localToWorld(GunHomeLocalPos) end
+        if isValid(VAxisHolo) then return VAxisHolo:getPos() end
+        if isValid(HAxisHolo) then return HAxisHolo:getPos() end
+    end
+    return SELF:getPos()
+end
+
+makeHolo = function(h, pos, ang)
+    if isValid(h) then
+        h:setParent()
+        h:setPos(pos)
+        h:setAngles(ang)
+    else
+        h = hologram_create(pos, ang, HOLO_MODEL, HOLO_SCALE)
+    end
+
+    h:setColor4Part(255, 255, 255, 0)
+    return h
+end
+
+updateAimPoint = function()
+    if not HitPosConnected or not HitPos then return end
+
+    if not LastHitPos then
+        AimWorldPos = HitPos
+        LastHitPos = HitPos
+        AimGeneration = AimGeneration + 1
+        updateActivityHooks()
+        return
+    end
+
+    local delta = HitPos - LastHitPos
+    local deltaSqr = delta:getLengthSqr()
+
+    if deltaSqr > TARGET_POS_EPS_SQ then
+        AimWorldPos = HitPos
+        LastHitPos = HitPos
+        AimGeneration = AimGeneration + 1
+        updateActivityHooks()
+        return
+    end
+end
+
+projectAimPoint = function(now)
+    -- The upstream gun controller owns target prediction and ballistic lead. HGA must consume the
+    -- latest world-space aim point directly and only stabilize the actuator against frame motion.
+    return AimWorldPos
+end
+
+detachEntities = function(unparent)
+    for _, ent in ipairs(Parented) do
+        if isValid(ent) then
+            if unparent then ent:setParent() else ent:setParent(SELF) end
+        end
+    end
+    Parented = {}
+end
+
+refreshLimits = function()
+    local minEl = MinElevation or 0
+    local maxEl = MaxElevation or 0
+    local minBr = MinBearing or 0
+    local maxBr = MaxBearing or 0
+    local aimSpeed = AimSpeed or 0
+    local aimAcceleration = AimAcceleration or 0
+
+    if not MinElevationConnected and not MaxElevationConnected then
+        minEl = DEFAULT_MIN_ELEVATION
+        maxEl = DEFAULT_MAX_ELEVATION
+    end
+    if not MinBearingConnected and not MaxBearingConnected then
+        minBr = DEFAULT_MIN_BEARING
+        maxBr = DEFAULT_MAX_BEARING
+    end
+    if not AimSpeedConnected then
+        aimSpeed = DEFAULT_AIM_SPEED
+    end
+    if not AimAccelerationConnected then
+        aimAcceleration = aimSpeed
+    end
+
+    LimitMinElevation = math_clamp(math_min(minEl, maxEl), -85, 85)
+    LimitMaxElevation = math_clamp(math_max(minEl, maxEl), -85, 89)
+    LimitMinBearing = math_clamp(math_min(minBr, maxBr), -180, 180)
+    LimitMaxBearing = math_clamp(math_max(minBr, maxBr), -180, 180)
+    LimitAimSpeed = math_max(0, aimSpeed)
+    LimitAimAcceleration = math_max(0, aimAcceleration)
+end
+
+captureHome = function()
+    HomeHAxisLocalAng = HAxisHolo:worldToLocalAngles(VAxisHolo:getAngles())
+    HomeVAxisLocalAng = VAxisHolo:worldToLocalAngles(GunHolo:getAngles())
+    HomeHAxisPitch = HomeHAxisLocalAng.pitch
+    HomeHAxisYaw = HomeHAxisLocalAng.yaw
+    HomeHAxisRoll = HomeHAxisLocalAng.roll
+    HomeVAxisPitch = HomeVAxisLocalAng.pitch
+    HomeVAxisYaw = HomeVAxisLocalAng.yaw
+    HomeVAxisRoll = HomeVAxisLocalAng.roll
+end
+
+seedForwardAim = function(seedEnt)
+    local origin = aimOrigin()
+    AimWorldPos = origin + seedEnt:getForward() * AIM_SEED_DISTANCE
+    LastHitPos = AimWorldPos
+end
+
+directionToLocalXYZ = function(x, y, z, pitch, yaw, roll)
+    local p = math_rad(pitch)
+    local yRad = math_rad(yaw)
+    local r = math_rad(roll)
+    local sp = math_sin(p)
+    local cp = math_cos(p)
+    local sy = math_sin(yRad)
+    local cy = math_cos(yRad)
+    local sr = math_sin(r)
+    local cr = math_cos(r)
+
+    local lx = x * cp * cy + y * cp * sy - z * sp
+    local ly =
+        x * (sr * sp * cy - cr * sy) +
+        y * (sr * sp * sy + cr * cy) +
+        z * sr * cp
+    local lz =
+        x * (cr * sp * cy + sr * sy) +
+        y * (cr * sp * sy - sr * cy) +
+        z * cr * cp
+
+    return lx, ly, lz
+end
+
+solveAimCommand = function(
+    framePitch, frameYaw, frameRoll, originX, originY, originZ, targetX, targetY, targetZ,
+    bearing, elevation
+)
+    local tx = targetX - originX
+    local ty = targetY - originY
+    local tz = targetZ - originZ
+    if tx * tx + ty * ty + tz * tz < 1 then return nil, nil end
+
+    local currentYaw = HomeHAxisYaw + bearing
+    local currentPitch = HomeVAxisPitch - elevation
+    local bx, by, bz = directionToLocalXYZ(tx, ty, tz, framePitch, frameYaw, frameRoll)
+    local hx, hy, hz = directionToLocalXYZ(bx, by, bz, currentPitch, currentYaw, 0)
+    local headingYaw = -math_deg(math_atan2(hy, hx))
+    local headingPitch = math_deg(math_atan2(hz, math_sqrt(hx * hx + hy * hy)))
+    local targetBearing = math_clamp(
+        math_normalizeAngle(currentYaw - headingYaw - HomeHAxisYaw), LimitMinBearing, LimitMaxBearing
+    )
+    local targetElevation = math_clamp(
+        HomeVAxisPitch - (currentPitch - headingPitch), LimitMinElevation, LimitMaxElevation
+    )
+    return targetBearing, targetElevation
+end
+
+traceFrameCommand = function(frameAng, origin, targetPos, bearing, elevation, targetBearing, targetElevation, dt)
+    if TraceFramePitch then
+        local oldBearing, oldElevation = solveAimCommand(
+            TraceFramePitch, TraceFrameYaw, TraceFrameRoll,
+            TraceOriginX, TraceOriginY, TraceOriginZ, TraceTargetX, TraceTargetY, TraceTargetZ,
+            TraceBearing, TraceElevation
+        )
+        local frameBearing, frameElevation = solveAimCommand(
+            frameAng.pitch, frameAng.yaw, frameAng.roll,
+            origin.x, origin.y, origin.z, TraceTargetX, TraceTargetY, TraceTargetZ,
+            TraceBearing, TraceElevation
+        )
+        local inputBearing, inputElevation = solveAimCommand(
+            frameAng.pitch, frameAng.yaw, frameAng.roll,
+            origin.x, origin.y, origin.z, targetPos.x, targetPos.y, targetPos.z,
+            TraceBearing, TraceElevation
+        )
+        if oldBearing and frameBearing and inputBearing then
+            local bearingError = math_normalizeAngle(targetBearing - bearing)
+            local elevationError = targetElevation - elevation
+            local movingAway = BearingVelocity * bearingError < 0 or ElevationVelocity * elevationError < 0
+            if movingAway and not TraceReported and printSizeLeft() >= 512 then
+                print(
+                    PREF .. DIAG_TAG .. "FRAME_TRACE dt=" .. dt ..
+                    " bf=" .. math_normalizeAngle(frameBearing - oldBearing) ..
+                    " bt=" .. math_normalizeAngle(inputBearing - frameBearing) ..
+                    " bs=" .. math_normalizeAngle(targetBearing - inputBearing) ..
+                    " be=" .. bearingError .. " bv=" .. BearingVelocity ..
+                    " ef=" .. (frameElevation - oldElevation) ..
+                    " et=" .. (inputElevation - frameElevation) ..
+                    " es=" .. (targetElevation - inputElevation) ..
+                    " ee=" .. elevationError .. " ev=" .. ElevationVelocity
+                )
+                TraceReported = true
+            elseif not movingAway then
+                TraceReported = false
+            end
+        end
+    end
+
+    TraceFramePitch, TraceFrameYaw, TraceFrameRoll = frameAng.pitch, frameAng.yaw, frameAng.roll
+    TraceOriginX, TraceOriginY, TraceOriginZ = origin.x, origin.y, origin.z
+    TraceTargetX, TraceTargetY, TraceTargetZ = targetPos.x, targetPos.y, targetPos.z
+    TraceBearing, TraceElevation = bearing, elevation
+end
+
+setHAxisLocalAngles = function(pitch, yaw, roll)
+    if LastHAxisPitch and
+        math_abs(math_normalizeAngle(pitch - LastHAxisPitch)) <= ANGLE_UPDATE_EPS and
+        math_abs(math_normalizeAngle(yaw - LastHAxisYaw)) <= ANGLE_UPDATE_EPS and
+        math_abs(math_normalizeAngle(roll - LastHAxisRoll)) <= ANGLE_UPDATE_EPS then
+        return
+    end
+
+    VAxisHolo:setLocalAngles(Angle(pitch, yaw, roll))
+    LastHAxisPitch = pitch
+    LastHAxisYaw = yaw
+    LastHAxisRoll = roll
+end
+
+setVAxisLocalAngles = function(pitch, yaw, roll)
+    if LastVAxisPitch and
+        math_abs(math_normalizeAngle(pitch - LastVAxisPitch)) <= ANGLE_UPDATE_EPS and
+        math_abs(math_normalizeAngle(yaw - LastVAxisYaw)) <= ANGLE_UPDATE_EPS and
+        math_abs(math_normalizeAngle(roll - LastVAxisRoll)) <= ANGLE_UPDATE_EPS then
+        return
+    end
+
+    GunHolo:setLocalAngles(Angle(pitch, yaw, roll))
+    LastVAxisPitch = pitch
+    LastVAxisYaw = yaw
+    LastVAxisRoll = roll
+end
+
+stepAxis = function(current, target, velocity, dt, minLimit, maxLimit)
+    local limitedArc = maxLimit - minLimit < 359.999
+    local error = limitedArc and (target - current) or math_normalizeAngle(target - current)
+    local absError = math_abs(error)
+    if absError < 0.001 then return target, 0 end
+    if LimitAimSpeed <= 0 or LimitAimAcceleration <= 0 then return target, 0 end
+
+    local maxDelta = LimitAimAcceleration * dt
+    local targetSpeed = math_min(LimitAimSpeed, math_sqrt(2 * LimitAimAcceleration * absError))
+    if error < 0 then targetSpeed = -targetSpeed end
+
+    velocity = velocity + math_clamp(targetSpeed - velocity, -maxDelta, maxDelta)
+    -- A changed command must never keep advancing on the old side of the target.
+    if velocity * error < 0 then velocity = 0 end
+    local step = velocity * dt
+    if step * error > 0 and math_abs(step) >= absError then
+        return target, 0
+    end
+
+    local nextValue = current + step
+    if limitedArc then
+        local clampedValue = math_clamp(nextValue, minLimit, maxLimit)
+        if clampedValue ~= nextValue then return clampedValue, 0 end
+        return clampedValue, velocity
+    end
+
+    return math_normalizeAngle(nextValue), velocity
+end
