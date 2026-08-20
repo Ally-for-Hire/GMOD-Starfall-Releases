@@ -36,6 +36,8 @@ loads in-game.
 - `merydians_public_gun_controller.txt`: public ballistic gun controller.
 - `merydians_sensor_suite.txt`: sensor suite and display companion.
 - `pbnc_network_controller.txt`: persistent battlefield command-net controller.
+- `holographic_gyro_aimer.txt`: holographic two-axis gyro aiming controller.
+- `pbnc_producer_adapter.txt`: narrow Wire/E2 producer bridge for PBNC missions.
 
 ## Core Libraries
 
@@ -50,8 +52,12 @@ loads in-game.
   realms.
 - `allylib/helpful_hud_functions.txt`: HUD draw wrappers, colors, font helpers,
   render-target helpers, and scaling utilities.
+- `allylib/merys_ballistics_kernel.txt`: shared static-only frame and inherited-velocity
+  helpers for public ballistic facades.
 - `allylib/merys_integrated_ballistics_computer.txt`: ACF-style static
   ballistic solve helper used by the public gun controller.
+- `allylib/pbnc_fire_service.txt`: shared PBNC mission claim, fire-gating, and
+  round-confirmation service.
 
 ## Shared Helper Conventions
 
