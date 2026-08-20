@@ -10,6 +10,7 @@ Function index:
 local allProjectiles = {}
 local explosiveQueue = {}
 local explosiveQueueHead = 1
+local explosiveQueueTail = 0
 local dt = game.getTickInterval()
 local maxExplosiveDamage = 500
 Projectile = class("Projectile")
@@ -40,7 +41,8 @@ function Projectile:initialize(pos, vel, model, hitBox, scale, damage, radius, a
     self.explosiveEntities = {}
 
     if self.projectileType == 1 then
-        explosiveQueue[#explosiveQueue + 1] = {self, math.ceil(damage / 500)}
+        explosiveQueueTail = explosiveQueueTail + 1
+        explosiveQueue[explosiveQueueTail] = {self, math.ceil(damage / 500)}
     end
     
     self.lightHolo:setParent(self.holoEntity)
@@ -75,7 +77,8 @@ end
 --- Class Logic
 function projectile_tick()
     -- Creating the required entities
-    while prop.canSpawn() and explosiveQueue[explosiveQueueHead] do
+    while prop.canSpawn() and explosiveQueueHead <= explosiveQueueTail
+        and explosiveQueue[explosiveQueueHead] do
         local queueEntry = explosiveQueue[explosiveQueueHead]
         local object = queueEntry[1]
         local count = queueEntry[2]
@@ -84,9 +87,10 @@ function projectile_tick()
             explosiveQueue[explosiveQueueHead] = nil
             explosiveQueueHead = explosiveQueueHead + 1
             print("Explosives Unfinished, " .. count .. " left.")
-            if explosiveQueueHead > #explosiveQueue then
+            if explosiveQueueHead > explosiveQueueTail then
                 explosiveQueue = {}
                 explosiveQueueHead = 1
+                explosiveQueueTail = 0
             end
             continue    
         end
@@ -101,9 +105,10 @@ function projectile_tick()
             explosiveQueue[explosiveQueueHead] = nil
             explosiveQueueHead = explosiveQueueHead + 1
         end
-        if explosiveQueueHead > #explosiveQueue then
+        if explosiveQueueHead > explosiveQueueTail then
             explosiveQueue = {}
             explosiveQueueHead = 1
+            explosiveQueueTail = 0
         end
     end
     
