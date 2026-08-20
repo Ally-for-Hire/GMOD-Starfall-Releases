@@ -1,161 +1,9 @@
+-- sftool-allow: FUNCTION_TOO_LARGE intentional sequential drivetrain controller loop
 --@name Ally Mobility Hours
 --@author Ally for Hire / Merydian9
 --@include allylib/simple_wire_helper.txt
 --@include allylib/general_algorithms.txt
 --@server
-
---- Version 0.24.0
--- v0.24.0 fixes two coupled low-speed limit-cycle bugs (a rig that "never really moves"
--- and welds that "keep welding and unwelding"). Both were memoryless actuators feeding
--- back on the quantity they perturb -- classic bang-bang chatter:
--- (1) CLUTCH SPAM (0<->1). clutchReleaseFromRPM mapped RPM->clutch with no state, so
--- pressing W revved past ReleaseRPM (clutch snaps to engaged) -> the load bogged the
--- engine below BiteRPM (clutch snaps to disengaged) -> free-rev -> repeat; torque only
--- arrived in useless pulses. Fix: a rate-limited actuator (ClutchState / clutchEngage)
--- eases toward the RPM target, and RELEASE is slower than ENGAGE, so a launch bog can't
--- retract a clutch mid-bite -- it keeps feeding torque until road speed builds. Dials:
--- CLUTCH_ENGAGE_RATE / CLUTCH_RELEASE_RATE.
--- (2) WELD/UNWELD CHURN. setWeldLatches engaged the instant speed dipped below
--- WELD_STOP_SPEED, so a rig pinned near 0 by bug (1) -- or a driver feathering throttle
--- -- churned the weld constraint on/off every tick (the "have to manually undo it"
--- mess). Fix: holdWeldLatches debounces engagement behind WELD_SETTLE_TIME of continuous
--- stopped + no-input; releasing the hold stays immediate (safety first).
--- v0.23.2: speed-compensated counter-steer (fixes "max speed severely capped"). With
--- real brake authority restored by 0.23.1, the always-on flat corrector was firing
--- near-constantly at cruise: yaw-rate noise for the same physical wobble grows with
--- speed, so the fixed 10 deg/s deadband is far too tight at speed, and each hit brakes
--- AND declutches one track. The deadband now widens and the commanded brake shrinks
--- linearly with speed (anchor BRAKE_SPEED_GATE: deadband 10 deg/s at rest, 20 at 50
--- km/h, 30 at 100). Post-turn corrections (40+ deg/s) still fire; straight cruise no
--- longer bleeds speed. (0.23.0 hid this entirely -- its 1/100th brakes made the
--- corrector a no-op.)
--- v0.23.1 fixes the three defects that made 0.23.0 undrivable:
--- (1) ACE misdetection on ACF-3 (the "no brakes, no steering" bug): the 0.23.0 probe
--- treated acfPropArmor/acfHeat as ACE-only, but ACF-3's own Starfall lib ALSO defines
--- acfPropArmor -- so an ACF-3 install read as ACE and every brake in the chip ran at
--- BRAKE_STRENGTH_ACE = 1 (1/100th strength on ACF-3's spin-removal scale). Detection
--- now requires an ACE-only method (aceSetArmorProperties / acfHeat) AND the absence
--- of an ACF-3-only marker (acfIsTurret), so it discriminates in both directions.
--- (2) Counter-steer braked the WRONG side (masked in 0.23.0 by the 1% brakes): with
--- forward drive, braking a track yaws the hull TOWARD that side, and Source +yaw is
--- LEFT (CCW), so damping a positive yaw needs the RIGHT track -- yawWhileDriving > 0
--- selects right, not < 0. The long-working v0.17-era config encoded exactly this
--- mapping (its INVERT_COUNTERSTEER=true default flipped the raw formula); the flip
--- was silently lost when v0.18.3 changed that knob's default. The closed-loop
--- mobility sim cannot catch this class of bug: its controller port and vehicle model
--- share one yaw convention, so an absolute sign error looks self-consistent.
--- (3) COUNTERSTEER_GAIN is calibrated in ACF-3 percent-points; on ACE's 0..1 torque
--- scale it saturated to full brake half a degree past the deadband (bang-bang). The
--- gain now scales by MAX_BRAKE_POWER/100 so authority is proportional on both mods.
--- Weld-latch braking (0.23.0): the chip now welds each drive wheel to the Base on a
--- no-input near-stop (speed < WELD_STOP_SPEED) and removes the welds the instant there
--- is driver input, BEFORE any throttle applies -- exactly like the ACF all-in-one
--- controller's SetLatches, with zero wiring. The dynamic Brake output only removes
--- wheel spin (friction-limited), so heavy rigs creep at a "stop" and cranking the value
--- just spazzes the wheels; the weld is the real hold. Wheels are auto-discovered from
--- the same acfLinks drivetrain walk as the engines. DISABLE_WELD_BRAKE = true reverts
--- to spin-brake only. Starfall removes chip-created constraints when the chip is
--- removed/restarted, so latches cannot outlive the chip. The LeftWeldLatch /
--- RightWeldLatch wire outputs now report the real internal latch state (previously
--- they fired on ANY brake, incl. steering, and were meant to be wired externally --
--- superseded by the internal welds).
--- Mod-aware brake scale (0.23.0): ACF-3's Brake removes Brake/100 of a wheel's spin
--- per tick (so ~100 = full), while ACE's Brake is a torque (Vel * Inertia * Brake / 5,
--- so ~1 is already full and 100 is a violent wheel spazz). The chip detects the
--- installed mod once at startup (via ACE-only Starfall entity methods) and resolves
--- MAX_BRAKE_POWER to BRAKE_STRENGTH_ACE or BRAKE_STRENGTH_ACF accordingly.
--- Counter-steer FLAT REWORK (0.23.0): the 0.18-0.22 counter-steer line (predictive
--- PID, self-calibrating noise/scale envelopes, brake-to-arrest, post-steer window,
--- heading hold) is SUPERSEDED and removed -- in-game it spun out, corrected the wrong
--- direction, chattered left/right, and abandoned turns before they finished. Replaced
--- with a flat, always-on-while-driving-straight corrector: brake = (|yaw| -
--- COUNTERSTEER_THRESHOLD) * COUNTERSTEER_GAIN on ONE track, ZERO brake inside the
--- fixed deadband, and ONE braked side per yaw-SIGN excursion (the side follows the
--- filtered yaw sign, so it cannot ping-pong within an excursion and re-commits
--- correctly even when a fast crossing skips the deadband between ticks). The side
--- convention is now TIED to the driver's A/D steering (AutoSteerInvert ~=
--- INVERT_STEERING, the same flip applyBrakeSteer uses), so if A/D steers correctly on
--- a rig, counter-steer corrects correctly by construction. The separate
--- INVERT_COUNTERSTEERING knob is REMOVED: that decoupling was the wrong-direction
--- spin-out (INVERT_STEERING=true rigs did not flip the correction, so it braked the
--- wrong track -> positive feedback). The reverse-bite transfer-gear flip is dropped
--- with it -- ship the pure brake model first.
--- Sourced from https://github.com/Ally-for-Hire/gmod-starfall-projects/blob/main/ally_mobility_hours.txt
--- Per-tick perf (0.22.1): the per-tick engine-liveness check (enginesReady, an isValid()
--- walk over every engine) is now throttled behind enginesReadyGated -- the full walk runs
--- every ENGINE_RECHECK_TICKS (~0.3s) and the cached verdict covers the ticks between. On a
--- multi-engine rig (up to ~14) that walk was the single largest avoidable per-tick cost,
--- spent re-confirming engines that almost never die. Engine loss is rare and self-correcting
--- (getEngineRPM falls back past a dead engine; a dead engine makes no torque), so the small
--- detection latency is harmless; updateEngineVariables reseeds the cache on every refresh so a
--- stale verdict can never respin the refresh gate. No behavior change for a healthy vehicle.
--- (0.19.x-0.22.x counter-steer history -- heading hold, self-calibration, windowing,
--- brake ramps -- removed as superseded; see the 0.23.0 note above. Chronology lives in
--- the wiki page for this script.)
--- Steering invert consolidation (0.18.3, revised 0.23.0): the old per-branch INVERT_*
--- knobs collapsed to ONE manual flip, INVERT_STEERING, which flips the DRIVER A/D
--- response (neutral steer inverts steerDir at the source; brake steer flips on
--- AutoSteerInvert ~= INVERT_STEERING). As of 0.23.0 the yaw auto-correction shares
--- that exact same flip (its separate knob was removed -- see above).
--- INVERTED_TRANSFERS is untouched: a different layer (which physical transfer entity
--- is left vs right). Reverse steers with the same polarity as forward.
--- Steering side detection (0.18.2): transfer L/R discovery now prefers Base-local
--- side positions instead of the main gearbox's local Y axis, so a rotated gearbox
--- no longer forces the transfer-side invert on most dupes. Single dual-clutch
--- gearboxes also infer whether the gearbox's Left/Right driveshaft attachments
--- are physically swapped on the Base, then auto-apply that polarity to brake
--- steer and counter-steer. The manual INVERT_STEERING knob (see 0.18.3) remains
--- as the override when a weird chassis is still crossed.
--- Perf (0.18.1): cut the steady-state per-tick cost (~300us -> target sub-100us).
--- The per-tick drivetrain checks no longer call the ACF type predicates
--- (acfIsEngine/acfIsGearbox -- each a sandboxed ACF call that re-runs IsACFEntity
--- and was being made 2x for the gearbox and ~2x per engine EVERY tick); the
--- entity types can't change while the entities stay valid (a rewire/swap forces a
--- full refresh), so enginesReady/getEngineRPM/needsDrivetrainRefresh and the
--- fail-closed gate now check plain isValid and let updateEngineVariables remain
--- the one authoritative type gate. isValid is localized. Separately, the ~14
--- per-field-write pcalls in writeOutputs collapse to a single pcall around the
--- whole write batch (setField is now a plain write); same death-recovery
--- semantics (fail-closed next refresh), far less pcall overhead. No behavior change.
--- Drivetrain (0.18.0): engine discovery now recurses the gearbox graph from the
--- MainGearbox to ANY depth (not just one level), so engine -> gearbox -> ... -> CVT
--- layouts find their engines. The product of the intermediate gearboxes' current
--- total ratios (the engine -> CVT-input reduction) is captured as EngineUpstreamRatio
--- and folded into the gear-speed math, so the shift schedule is correct when the
--- engines are NOT wired straight to the CVT. EngineUpstreamRatio = 1 (unchanged
--- behavior) when they are direct.
--- Perf (0.17.1): per-tick wirelink writes now pass stable constant slot keys to
--- updateWirelinkField, so the backend stops rebuilding a tostring(wl)..field
--- change-cache key (string garbage) on every write. resetChanged() is called on
--- each drivetrain refresh so a relinked wirelink isn't suppressed by a stale
--- role-keyed value. No behavior change; writes were already value-suppressed.
--- Death-hardening: every wirelink write is pcall-protected, because a wirelink
--- to a dead entity throws "Object no longer valid" on any access (so an
--- isValid(wl) probe cannot guard it -- the probe itself raises). The Pod
--- wirelink is isValid-gated in fail-closed, and stale engine/transfer writes
--- are swallowed instead of indexing into a NULL entity. The chip drops to
--- fail-closed on the next tick when any cached entity dies.
-
---[[
-Tracked / wheeled ACF mobility controller.
-Inputs:  MainGearbox, Base, Pod wirelink.
-Outputs: LeftWeldLatch, RightWeldLatch (status only: they report the internal
-weld-latch state; the chip creates its own welds, no wiring needed).
-Engines are auto-discovered by recursively walking MainGearbox:acfLinks() through
-any depth of intermediate gearboxes / transfer cases (accumulating their ratios)
-and driven directly via their own wirelinks, so no Engine wire input or Throttle
-wire output is required. The same walk collects the drive wheels, which the chip
-welds to the Base while parked (see the weld-latch section) for a creep-free hold.
-
-Drive convention (applied in both neutral-steer and brake-steer branches):
-  A / left  -> brake / disengage the LEFT side.
-  D / right -> brake / disengage the RIGHT side.
-The chip auto-detects the physical side of transfers and dual-clutch outputs
-from Base-local positions. If A/D driver steering comes out backwards on a given
-chassis, flip INVERT_STEERING; the straight-line yaw auto-correction shares that
-same flip, so fixing A/D fixes the correction side with it. Flip
-INVERTED_TRANSFERS only if the auto transfer-side guess itself is wrong.
-]]--
 
 require("allylib/simple_wire_helper.txt")
 require("allylib/general_algorithms.txt")
@@ -170,9 +18,9 @@ require("allylib/general_algorithms.txt")
 -- engine?". isValid is localized because it is now the most-called per-tick op.
 local isValid = isValid
 
-updateInputs("MainGearbox:ENTITY Base:ENTITY Pod:WIRELINK")
+updateInputs("MainGearbox:ENTITY Base:ENTITY ReferenceBase:ENTITY Pod:WIRELINK")
 unnetworkInputs(true)
-updateOutputs("LeftWeldLatch:NORMAL RightWeldLatch:NORMAL")
+updateOutputs("LeftWeldLatch:NORMAL RightWeldLatch:NORMAL CounterSteerWeld:NORMAL")
 
 ----------------------------------------------------------------------
 -- Config
@@ -188,8 +36,9 @@ IDLE_THROTTLE     = 0
 -- spin per tick (values ~100 = full braking); ACE's Brake is a torque (Vel * Inertia *
 -- Brake / 5, acf_gearbox ActWheel), so ~1 is already full and 100 spazzes the wheels.
 -- MAX_BRAKE_POWER is resolved from these once at startup (see IS_ACE below).
-BRAKE_STRENGTH_ACF = 100   -- ACF-3 spin-removal scale
-BRAKE_STRENGTH_ACE = 1     -- ACE torque-brake scale
+BRAKE_STRENGTH_ACF = 100   -- AMH ACF-3 fallback spin-removal scale
+BRAKE_STRENGTH_ACE = 1     -- AMH ACE fallback torque-brake scale
+BRAKE_STRENGTH_OVERRIDE = 0 -- >0 forces this Brake value for either backend; 0 keeps the backend default above
 SCALE_BRAKES     = false
 BRAKE_SPEED_GATE = 50      -- km/h
 
@@ -203,12 +52,16 @@ WELD_STOP_SPEED    = 4     -- km/h; below this with no input, the weld latches e
 -- the threshold or the driver feathers throttle. Require this many seconds of continuous
 -- stopped + no-input before welding; releasing the hold stays immediate (safety first).
 WELD_SETTLE_TIME   = 0.3   -- s of settled parking before the weld latches engage
+WELD_BRAKE_TURNS   = true  -- ACE needs a welded selected side because its Brake actuator is weak
+WELD_COUNTERSTEER  = true  -- weld the selected side during an active yaw correction
+ACE_WELD_TURN_PRIMARY = true  -- ACE manual turns use the welded side as primary; ACF keeps Brake fallback
 
 HAS_WHEELS                   = false
 DISABLE_NEUTRAL_STEER        = false
 AUTO_DETECT_STEERING_SIDE    = true   -- infer physical L/R sides from Base-local positions
 INVERTED_TRANSFERS           = false  -- manual transfer-side override after auto-detect/fallback
 INVERT_STEERING              = true   -- flip if A/D driver steering responds the wrong way
+STEERING_RESPONSE_RATE       = 5.0    -- command units/s; 0->full in ~0.2 s, lower = finer/softer
 
 -- Flat straight-line yaw corrector (v0.23.0). Brake is proportional to how far the
 -- hull's yaw RATE exceeds a fixed deadband X; below X nothing brakes, so the hull
@@ -219,10 +72,15 @@ COUNTERSTEER_THRESHOLD = 10.0  -- X: yaw-rate deadband (deg/s). Below this, ZERO
                                -- ignore more wobble; this is the primary anti-chatter dial.
 COUNTERSTEER_GAIN      = 2.0   -- brake % per deg/s of yaw ABOVE X (authority). e.g. X=10, gain=2
                                -- -> a 60 deg/s spin (50 over) commands 100% brake. "1:1" = gain 1.
+COUNTERSTEER_GAIN_ACE  = 0.10  -- ACE Brake units per deg/s above X. AMH caps normal braking at
+                               -- 1 even though ACE accepts 0..100. This is a
+                               -- separate starting gain; speed compensation still attenuates it.
 COUNTERSTEER_YAW_TAU   = 0.10  -- LIGHT sensor de-noise low-pass only (s). Keep small; the old 0.5
                                -- added lag. Set 0 for raw yaw rate.
+COUNTERSTEER_EMERGENCY_YAW = 35 -- deg/s: countersteer may take over during held A/D above this rate
 
-CLUTCH_START = 0.8 -- start releasing clutch once RPM hits PowerMin * this
+CLUTCH_START = 0.9 -- start releasing clutch once RPM hits PowerMin * this
+CLUTCH_RPM_HYSTERESIS = 0.05 -- fraction of normalized PowerMin; prevents bite-threshold chatter
 -- The clutch actuator is RATE-LIMITED so it can't snap 1<->0 in a single tick. Applying
 -- the raw RPM target directly spammed the clutch: engaging bit the engine, RPM dropped
 -- back below BiteRPM, the target snapped to fully-disengaged, RPM recovered, repeat -- the
@@ -246,9 +104,18 @@ CLUTCH_FULL = 1 -- ACF clutch input: 1 disengages, 0 fully engages
 -- ACF transfer-case "Gear" field: 1 = forward, 2 = reverse.
 FORWARD_TRANSFER_GEAR = 1
 REVERSE_TRANSFER_GEAR = 2
--- Safety bound on the recursive drivetrain walk. The visited-set already prevents
--- cycles; this just caps pathologically deep link graphs.
-MAX_DRIVETRAIN_DEPTH  = 16
+-- Safety bounds on the recursive drivetrain walk. The visited-set prevents cycles;
+-- the node cap prevents a highly branched contraption from consuming a whole tick,
+-- while the generous depth reaches engine branches behind long differential trains.
+MAX_DRIVETRAIN_DEPTH  = 64
+MAX_DRIVETRAIN_NODES  = 128
+MAX_ENGINE_SEARCH     = 32  -- bounded ACE reverse-link fallback; normal acfLinks path stays first
+MAX_ENGINES            = 16  -- covers multi-engine vehicles without making discovery a hot loop
+MAX_WHEELS             = 32  -- covers tracked and wheeled layouts in the active fleet
+MAX_TRANSFER_LINKS     = 16  -- bounds transfer-case fan-out during drivetrain discovery
+MAX_GEAR_LINKS         = 32  -- bounds linked gearboxes while preserving normal ACF layouts
+MAX_GEAR_SLOTS         = 16  -- exceeds the practical gearbox range used by the controller
+MAX_CONSTRAINT_TREE    = 256 -- bounds generic constraint discovery around the vehicle
 SIDE_DETECT_EPSILON   = 1 -- GU; side split must be clearer than this to trust it
 INLINE_TRANSFERS             = true   -- transfers expose one "Gear" field (stock ACF)
 
@@ -266,7 +133,8 @@ local aceOk, aceFound = pcall(function()
     return (c.aceSetArmorProperties ~= nil or c.acfHeat ~= nil) and c.acfIsTurret == nil
 end)
 IS_ACE = aceOk and aceFound == true
-MAX_BRAKE_POWER = IS_ACE and BRAKE_STRENGTH_ACE or BRAKE_STRENGTH_ACF
+MAX_BRAKE_POWER = BRAKE_STRENGTH_OVERRIDE > 0 and BRAKE_STRENGTH_OVERRIDE
+    or (IS_ACE and BRAKE_STRENGTH_ACE or BRAKE_STRENGTH_ACF)
 
 ----------------------------------------------------------------------
 -- Counter-steer filter coefficient (derived, don't tune)
@@ -275,11 +143,11 @@ MAX_BRAKE_POWER = IS_ACE and BRAKE_STRENGTH_ACE or BRAKE_STRENGTH_ACF
 ----------------------------------------------------------------------
 local function csAlpha(tau) return THINK_DT / (tau + THINK_DT) end
 local CS_YAW_ALPHA = csAlpha(COUNTERSTEER_YAW_TAU)
--- COUNTERSTEER_GAIN is calibrated in ACF-3 percent-points (brake % per deg/s over the
--- deadband). ACE's whole brake scale is 0..BRAKE_STRENGTH_ACE (~1), so the commanded
--- correction must shrink with it -- otherwise the corrector saturates to full brake
--- half a degree past the deadband and turns bang-bang on ACE installs.
-local CS_BRAKE_SCALE = MAX_BRAKE_POWER / 100
+-- COUNTERSTEER_GAIN is an ACF-3 percentage-point gain. ACE's Brake field is a torque
+-- multiplier, so it has a separate starting gain. The old ACF-percent /100 conversion
+-- was 0.02 with AMH's ACE brake default of 1; v0.34 uses 0.10 instead. Live ACE handling
+-- remains the authority for further tuning.
+local CS_BRAKE_GAIN = IS_ACE and COUNTERSTEER_GAIN_ACE or COUNTERSTEER_GAIN
 
 ----------------------------------------------------------------------
 -- Mutable state
@@ -293,9 +161,17 @@ EngineThrottleSlots           = {}  -- stable changed()-cache keys per engine wi
 EngineActiveSlots             = {}
 EngineCount, EngineWeight     = 0, 0
 EngineReady                   = false
-ENGINE_RECHECK_TICKS          = 3      -- full engine-validity walk runs every Nth tick; cached between (see enginesReadyGated)
+ENGINE_RECHECK_TICKS = 3 -- full engine walk runs every Nth tick; cached between checks
 EnginesReadyCached            = false  -- last full enginesReady() verdict, reused between walks
 EngineRecheckCountdown        = 0      -- ticks remaining until the next full walk
+DRIVETRAIN_RETRY_TICKS        = 10     -- failed discovery retries once/s, not every 0.1 s
+DrivetrainRetryCountdown      = 0
+ForwardEngineSearchAvailable  = nil    -- false after a denied/missing find permission
+FORWARD_ENGINE_SEARCH_REFRESHES = 5    -- full-server ACE fallback at most every 5 failed refreshes
+ForwardEngineSearchCountdown  = 0
+POD_RECHECK_TICKS             = 5      -- protected wirelink validity call every 0.5 s
+PodAliveCached                = false
+PodRecheckCountdown           = 0
 PowerMin, PowerMax            = 0, 0
 BiteRPM, ReleaseRPM           = 0, 0
 TransferRatio                 = 1
@@ -309,6 +185,9 @@ GearCount, ReverseGears       = 0, 0
 IsAutogearing                 = false
 CanNeutralSteer               = false
 DetectedDualClutch            = false
+DetectedRegenSteering         = false
+LeftTransferDual              = false
+RightTransferDual             = false
 AutoSteerInvert               = false
 
 OutputGearSlot                = 1
@@ -317,22 +196,40 @@ OutputThrottle                = 0
 OutputLeftGear, OutputRightGear     = FORWARD_TRANSFER_GEAR, FORWARD_TRANSFER_GEAR
 OutputLeftClutch, OutputRightClutch = CLUTCH_FULL, CLUTCH_FULL
 OutputLeftBrake, OutputRightBrake   = MAX_BRAKE_POWER, MAX_BRAKE_POWER
+OutputSteerRate                     = 0
 ClutchState                         = CLUTCH_FULL -- rate-limited clutch position; eases toward the RPM target
+ClutchEngagementAllowed             = false
 
 CounterSteerYawF = 0      -- lightly low-passed yaw rate (deg/s)
 CounterSteerWarm = false  -- false until the low-pass is seeded this engagement
 CounterSteerSide = 0      -- committed brake side: +1 right, -1 left, 0 = coasting in deadband
+YawSampleBase = nil       -- angle-source entity used by the reference-frame yaw sampler
+YawSampleLast = 0
+YawSampleReady = false
+SteerCommand     = 0      -- shaped brake-steer command (-1..1); avoids binary full-lock turns
 
 Wheels, WheelHas = {}, {} -- discovered drive-wheel entities (list + dedupe set)
 WheelCount       = 0
 WeldLatches      = {}     -- wheel entity -> SF weld constraint (the parked hold)
+TurnWeldLatches  = {}     -- wheel entity -> SF weld constraint (temporary brake-turn lock)
+TurnWeldDirection = 0     -- current physical turn-weld side: +1/-1, 0 = none
+TurnWeldActive = false    -- true only after every selected turn-wheel weld exists
+TurnWeldRetryCountdown = 0
+TurnWeldOwner = 0         -- 0 none, 1 manual A/D, 2 counter-steer
+CounterWeldSide = 0       -- active counter-steer weld side; separate from manual A/D ownership
 Latched          = false  -- true while the weld latches are engaged
 WeldSettle       = 0      -- s of continuous want-hold accumulated; gates weld engagement (anti-churn)
+WeldRetryCountdown = 0    -- failed parked weld creation retries at 1 Hz
 
 EngineStateDirty = true
-local function markDrivetrainDirty() EngineStateDirty = true end
+local function markDrivetrainDirty()
+    EngineStateDirty = true
+    ForwardEngineSearchCountdown = 0
+end
+local function markPodDirty() PodRecheckCountdown = 0 end
 inputClk("MainGearbox", markDrivetrainDirty)
 inputClk("Base", markDrivetrainDirty)
+inputClk("Pod", markPodDirty)
 
 local PrevMainGearbox = nil
 
@@ -383,11 +280,57 @@ end
 -- (sets LastEngineThrottle = nil) so the first write after a refresh/relink
 -- force-pushes to the rebuilt engine list (which also had resetChanged() run).
 local LastEngineThrottle, LastEngineActive = nil, nil
+local LastOutputGear, LastOutputThrottle, LastOutputReady, LastOutputSteerRate = nil, nil, nil, nil
+local LastOutputLeftBrake, LastOutputRightBrake = nil, nil
+local LastOutputLeftClutch, LastOutputRightClutch = nil, nil
+local LastOutputLeftGear, LastOutputRightGear = nil, nil
+local LastOutputNeutral, LastOutputDual, LastOutputRegen = nil, nil, nil
+local LastOutputLeftTransferDual, LastOutputRightTransferDual = nil, nil
+local LastReportedLeftLatch, LastReportedRightLatch, LastReportedCounterWeld = nil, nil, nil
+
+-- The wire helper's per-field changed() gate prevents wire propagation, but each call
+-- still crosses the helper/sandbox boundary. Cache the complete actuator frame here so
+-- a cruising vehicle with unchanged control state performs no wirelink calls at all.
+local function resetOutputWriteCache()
+    LastEngineThrottle, LastEngineActive = nil, nil
+    LastOutputGear, LastOutputThrottle, LastOutputReady, LastOutputSteerRate = nil, nil, nil, nil
+    LastOutputLeftBrake, LastOutputRightBrake = nil, nil
+    LastOutputLeftClutch, LastOutputRightClutch = nil, nil
+    LastOutputLeftGear, LastOutputRightGear = nil, nil
+    LastOutputNeutral, LastOutputDual, LastOutputRegen = nil, nil, nil
+    LastOutputLeftTransferDual, LastOutputRightTransferDual = nil, nil
+    LastReportedLeftLatch, LastReportedRightLatch, LastReportedCounterWeld = nil, nil, nil
+end
+
+local function outputFrameChanged()
+    if OutputGear == LastOutputGear and OutputThrottle == LastOutputThrottle
+        and EngineReady == LastOutputReady
+        and OutputSteerRate == LastOutputSteerRate
+        and OutputLeftBrake == LastOutputLeftBrake and OutputRightBrake == LastOutputRightBrake
+        and OutputLeftClutch == LastOutputLeftClutch and OutputRightClutch == LastOutputRightClutch
+        and OutputLeftGear == LastOutputLeftGear and OutputRightGear == LastOutputRightGear
+        and CanNeutralSteer == LastOutputNeutral and DetectedDualClutch == LastOutputDual
+        and DetectedRegenSteering == LastOutputRegen
+        and LeftTransferDual == LastOutputLeftTransferDual
+        and RightTransferDual == LastOutputRightTransferDual then
+        return false
+    end
+    LastOutputGear, LastOutputThrottle, LastOutputReady, LastOutputSteerRate =
+        OutputGear, OutputThrottle, EngineReady, OutputSteerRate
+    LastOutputLeftBrake, LastOutputRightBrake = OutputLeftBrake, OutputRightBrake
+    LastOutputLeftClutch, LastOutputRightClutch = OutputLeftClutch, OutputRightClutch
+    LastOutputLeftGear, LastOutputRightGear = OutputLeftGear, OutputRightGear
+    LastOutputNeutral, LastOutputDual, LastOutputRegen =
+        CanNeutralSteer, DetectedDualClutch, DetectedRegenSteering
+    LastOutputLeftTransferDual, LastOutputRightTransferDual = LeftTransferDual, RightTransferDual
+    return true
+end
+
 local function writeEngineWires(throttle, active)
     local activeNum = active and 1 or 0
     if throttle == LastEngineThrottle and activeNum == LastEngineActive then return end
     LastEngineThrottle, LastEngineActive = throttle, activeNum
-    for i = 1, EngineCount do
+    for i = 1, math.min(EngineCount, MAX_ENGINES) do
         local wl = EngineWLs[i]
         if wl then
             setField(wl, "Throttle", throttle,  EngineThrottleSlots[i])
@@ -410,7 +353,7 @@ local function hasCurrentEngineWL(wl)
 end
 
 local function stopStaleEngineWires(previousWLs)
-    for i = 1, #previousWLs do
+    for i = 1, math.min(#previousWLs, MAX_ENGINES) do
         local wl = previousWLs[i]
         if wl and not hasCurrentEngineWL(wl) then
             -- setField no longer self-pcalls; a stale snapshot wirelink can point
@@ -433,12 +376,36 @@ local function writeWirelinkOutputs()
 
     if CanNeutralSteer then
         if not LeftWL or not RightWL then return end
-        setBothFields(LeftWL,  "Left Brake",  "Right Brake",  OutputLeftBrake,   "lLB", "lRB")
-        setBothFields(RightWL, "Left Brake",  "Right Brake",  OutputRightBrake,  "rLB", "rRB")
-        setBothFields(LeftWL,  "Left Clutch", "Right Clutch", OutputLeftClutch,  "lLC", "lRC")
-        setBothFields(RightWL, "Left Clutch", "Right Clutch", OutputRightClutch, "rLC", "rRC")
+        -- Separate transfers are the physical left/right actuator even when each one
+        -- is a normal single-clutch gearbox. Its Wire inputs are then Brake/Clutch,
+        -- not Left/Right Brake/Clutch; writing the latter through a wirelink throws and
+        -- aborts this entire protected output batch. Dual transfers retain their split
+        -- fields, so both ACE and ACF receive only inputs the concrete entity exposes.
+        if LeftTransferDual then
+            setBothFields(LeftWL, "Left Brake", "Right Brake", OutputLeftBrake, "lLB", "lRB")
+            setBothFields(LeftWL, "Left Clutch", "Right Clutch", OutputLeftClutch, "lLC", "lRC")
+        else
+            setField(LeftWL, "Brake", OutputLeftBrake, "lBrake")
+            setField(LeftWL, "Clutch", OutputLeftClutch, "lClutch")
+        end
+        if RightTransferDual then
+            setBothFields(RightWL, "Left Brake", "Right Brake", OutputRightBrake, "rLB", "rRB")
+            setBothFields(RightWL, "Left Clutch", "Right Clutch", OutputRightClutch, "rLC", "rRC")
+        else
+            setField(RightWL, "Brake", OutputRightBrake, "rBrake")
+            setField(RightWL, "Clutch", OutputRightClutch, "rClutch")
+        end
         setSideGear(LeftWL,  OutputLeftGear,  "lG", "lLG", "lRG")
         setSideGear(RightWL, OutputRightGear, "rG", "rLG", "rRG")
+    elseif DetectedRegenSteering then
+        -- ACE DoubleDiff is also a dual-clutch gearbox, but its steering authority is
+        -- the separate Steer Rate actuator. Keep its dual brake/clutch fields for the
+        -- normal hold/fail-safe paths and write Steer Rate in the same batch.
+        setField(MainWL, "Left Brake",   OutputLeftBrake,   "mLB")
+        setField(MainWL, "Right Brake",  OutputRightBrake,  "mRB")
+        setField(MainWL, "Left Clutch",  OutputLeftClutch,  "mLC")
+        setField(MainWL, "Right Clutch", OutputRightClutch, "mRC")
+        setField(MainWL, "Steer Rate", OutputSteerRate, "mSteerRate")
     elseif DetectedDualClutch then
         setField(MainWL, "Left Brake",   OutputLeftBrake,   "mLB")
         setField(MainWL, "Right Brake",  OutputRightBrake,  "mRB")
@@ -451,14 +418,33 @@ local function writeWirelinkOutputs()
 end
 
 local function writeOutputs()
-    -- Status pins only (kept for wire-contract compat): they report the REAL internal
-    -- weld-latch state. The old OutputLeftBrake > 0 coupling mis-fired on steering and
-    -- counter-steer; the chip now makes its own welds, so nothing needs to wire these.
-    local latched = Latched and 1 or 0
-    LeftWeldLatch, RightWeldLatch = latched, latched
+    -- Status pins report only real chip-created welds: parked holds light both pins;
+    -- an active turn/counter weld lights only its physical side. CounterSteerWeld
+    -- distinguishes a true counter weld from a manual A/D turn weld.
+    local leftLatch, rightLatch = Latched and 1 or 0, Latched and 1 or 0
+    if not Latched and TurnWeldActive then
+        leftLatch = TurnWeldDirection < 0 and 1 or 0
+        rightLatch = TurnWeldDirection > 0 and 1 or 0
+    end
+    local counterWeld = TurnWeldActive and TurnWeldOwner == 2 and 1 or 0
+    if leftLatch ~= LastReportedLeftLatch or rightLatch ~= LastReportedRightLatch
+        or counterWeld ~= LastReportedCounterWeld then
+        LeftWeldLatch, RightWeldLatch = leftLatch, rightLatch
+        CounterSteerWeld = counterWeld
+        LastReportedLeftLatch, LastReportedRightLatch, LastReportedCounterWeld =
+            leftLatch, rightLatch, counterWeld
+    end
 
-    -- One pcall guards the whole write batch (see writeWirelinkOutputs note).
-    pcall(writeWirelinkOutputs)
+    -- One pcall guards the whole changed actuator batch. On a failed access discard
+    -- every cache entry so the next tick re-attempts/fail-closes instead of treating a
+    -- partially written frame as delivered.
+    if outputFrameChanged() then
+        local ok = pcall(writeWirelinkOutputs)
+        if not ok then
+            resetOutputWriteCache()
+            EngineStateDirty = true
+        end
+    end
 
     if DEBUG_GEARS and OutputGear ~= PrevWrittenGear then
         print("AMH shift -> Gear", OutputGear, "slot", OutputGearSlot, "auto", IsAutogearing)
@@ -488,6 +474,28 @@ local function addTurnBrake(turnDir, brake, clutch)
     if turnDir > 0 then addRightSide(brake, clutch) else addLeftSide(brake, clutch) end
 end
 
+-- ACE weld-primary turns already lock the selected wheel mechanically. Keep the
+-- normal launch clutch state only after the selected weld really exists; forcing
+-- CLUTCH_FULL on every successful turn tick made the clutch visibly cycle while
+-- the weld was doing the actual braking. Failed/disabled welds retain the old
+-- brake-turn fallback instead of losing both actuators.
+local function aceTurnWeldActive()
+    return IS_ACE and ACE_WELD_TURN_PRIMARY and WELD_BRAKE_TURNS and TurnWeldActive
+end
+
+local function turnClutchState()
+    return aceTurnWeldActive() and ClutchState or CLUTCH_FULL
+end
+
+-- Shape the driver's binary/analog steering request into a bounded command. This is only
+-- used by brake-steer: neutral-steer's transfer Gear is inherently discrete. A quick A/D
+-- tap therefore applies only part of the available side brake instead of full lock.
+local function shapeSteering(target)
+    local step = STEERING_RESPONSE_RATE * THINK_DT
+    SteerCommand = SteerCommand + clampValue(target - SteerCommand, -step, step)
+    return SteerCommand
+end
+
 ----------------------------------------------------------------------
 -- ACF helpers
 -- Class-string checks first; ACF starfall methods throw on non-ACF ents.
@@ -502,6 +510,16 @@ local function isWirelinkAlive(wl)
     if not wl then return false end
     local ok, valid = pcall(isValid, wl)
     return ok and valid == true
+end
+
+local function podReadyGated()
+    if PodRecheckCountdown > 0 then
+        PodRecheckCountdown = PodRecheckCountdown - 1
+        return PodAliveCached
+    end
+    PodRecheckCountdown = POD_RECHECK_TICKS
+    PodAliveCached = isWirelinkAlive(Pod)
+    return PodAliveCached
 end
 
 local function isACFEntity(ent)
@@ -526,6 +544,13 @@ local function isTransferCase(ent)
     if not isACFEntity(ent) then return false end
     local t = ent:acfType()
     return t == "Transfer Case" or t == "Transfer"
+end
+
+-- ACE DoubleDiff gearboxes are dual-clutch and expose a separate Steer Rate input.
+-- The category identifies the one case where the generic dual brake writer must also
+-- send the dedicated regenerative steering command.
+local function isRegenSteering(ent)
+    return isGearbox(ent) and ent:acfType() == "Regenerative Steering"
 end
 
 local function gearboxTotalRatio(ent, gear)
@@ -562,8 +587,37 @@ local function hasAutoSideBase()
     return AUTO_DETECT_STEERING_SIDE and isInputEntity(Base)
 end
 
+local function getAngleBase()
+    return isInputEntity(ReferenceBase) and ReferenceBase or Base
+end
+
+-- ReferenceBase may provide a useful orientation while having no useful physics angular
+-- velocity (for example, a parented or otherwise non-authoritative helper). Derive the
+-- yaw rate from its actual angle so this input is genuinely angle-only as intended.
+local function sampleReferenceYawRate()
+    local angleBase = getAngleBase()
+    if not isInputEntity(angleBase) then
+        YawSampleBase, YawSampleReady = nil, false
+        return 0
+    end
+
+    local yaw = angleBase:getAngles().y
+    if angleBase ~= YawSampleBase or not YawSampleReady then
+        YawSampleBase, YawSampleLast, YawSampleReady = angleBase, yaw, true
+        return 0
+    end
+
+    local delta = yaw - YawSampleLast
+    if delta > 180 then delta = delta - 360 elseif delta < -180 then delta = delta + 360 end
+    YawSampleLast = yaw
+    return delta / THINK_DT
+end
+
 local function baseSideY(pos)
-    return Base:worldToLocal(pos).y
+    local angleBase = getAngleBase()
+    -- Use Base's position as the origin, but the reference base's orientation. This keeps
+    -- side classification tied to the real rig while avoiding a bad Base angle.
+    return angleBase:worldToLocal(pos).y - angleBase:worldToLocal(Base:getPos()).y
 end
 
 local function swapTransfers()
@@ -581,6 +635,91 @@ end
 -- the pcalls swallow the denial and the chip degrades to spin-brake-only.
 ----------------------------------------------------------------------
 local constraint_weld = constraint.weld
+local constraint_getTable = constraint.getTable
+
+local function clearTurnWeldLatches()
+    if TurnWeldDirection == 0 then return end
+    for wheel, held in pairs(TurnWeldLatches) do
+        if held and held:isValid() then pcall(held.remove, held) end
+        TurnWeldLatches[wheel] = nil
+    end
+    TurnWeldDirection = 0
+    TurnWeldActive = false
+    TurnWeldRetryCountdown = 0
+    TurnWeldOwner = 0
+end
+
+-- Lock only the physical side that brake-steer selected. The installed vehicle convention is
+-- Base-local +Y = left and -Y = right; this is intentionally kept separate from wire-brake
+-- polarity. This
+-- is deliberately a separate table from parked latches: releasing A/D must unlock the
+-- turn side even while the vehicle remains under throttle.
+-- Turn welds use a physical side (+1 right, -1 left), never a transfer assignment.
+-- Transfer L/R labels are drivetrain topology and can be arbitrary on a dupe.
+local function setTurnWeldLatches(physicalSide, enabled)
+    if not enabled or physicalSide == 0 or not isInputEntity(Base) then
+        clearTurnWeldLatches()
+        return
+    end
+
+    local direction = physicalSide > 0 and 1 or -1
+    if TurnWeldDirection == direction and TurnWeldRetryCountdown > 0 then
+        TurnWeldRetryCountdown = TurnWeldRetryCountdown - 1
+        return
+    end
+    if TurnWeldDirection ~= 0 and TurnWeldDirection ~= direction then clearTurnWeldLatches() end
+
+    local wantLeft = direction < 0
+    local allEngaged, selectedCount = true, 0
+    for i = 1, math.min(WheelCount, MAX_WHEELS) do
+        local wheel = Wheels[i]
+        local sideY = isValid(wheel) and baseSideY(wheel:getPos()) or 0
+        local selected = (wantLeft and sideY > SIDE_DETECT_EPSILON)
+            or (not wantLeft and sideY < -SIDE_DETECT_EPSILON)
+        local held = TurnWeldLatches[wheel]
+
+        if selected then
+            selectedCount = selectedCount + 1
+            if not (held and held:isValid()) then
+                local ok, c = pcall(constraint_weld, wheel, Base, 0, 0, 0, true)
+                TurnWeldLatches[wheel] = (ok and c) or nil
+            end
+            if not TurnWeldLatches[wheel] then allEngaged = false end
+        end
+    end
+    if selectedCount == 0 then allEngaged = false end
+    TurnWeldDirection = direction
+    TurnWeldActive = allEngaged
+    -- Retain a live direction without rescanning wheels every driving tick. A failed
+    -- permission/constraint attempt is retried at 1 Hz instead of burning quota at 10 Hz.
+    TurnWeldRetryCountdown = allEngaged and 1e9 or DRIVETRAIN_RETRY_TICKS
+end
+
+local function clearCounterSteerWeld()
+    if TurnWeldOwner == 2 then clearTurnWeldLatches() end
+    CounterWeldSide = 0
+end
+
+local function setManualTurnWeld(turnDir)
+    -- turnDir is the raw driver's physical A/D direction: +right / -left.
+    setTurnWeldLatches(turnDir, WELD_BRAKE_TURNS)
+    if WELD_BRAKE_TURNS then TurnWeldOwner = 1 end
+end
+
+local function updateCounterSteerWeld(turnDir)
+    if not WELD_COUNTERSTEER then
+        clearCounterSteerWeld()
+        return
+    end
+
+    local direction = turnDir > 0 and 1 or -1
+    if CounterWeldSide ~= direction then
+        clearTurnWeldLatches()
+        CounterWeldSide = direction
+    end
+    setTurnWeldLatches(direction, WELD_COUNTERSTEER)
+    TurnWeldOwner = 2
+end
 
 local function isWheel(ent)
     if not isValid(ent) then return false end
@@ -592,9 +731,63 @@ end
 
 local function addWheel(ent)
     if WheelHas[ent] then return end
+    if WheelCount >= MAX_WHEELS then return end
     WheelHas[ent] = true
     WheelCount = WheelCount + 1
     Wheels[WheelCount] = ent
+end
+
+local function isConstraintTreeWheel(ent)
+    if not isWheel(ent) then return false end
+    local class = ent:getClass()
+    if class ~= "prop_physics" and class ~= "tire" then return false end
+
+    local model = string.lower(ent:getModel() or "")
+    return string.find(model, "wheel", 1, true) ~= nil
+        or string.find(model, "tire", 1, true) ~= nil
+        or string.find(model, "tyre", 1, true) ~= nil
+        or string.find(model, "track", 1, true) ~= nil
+end
+
+-- ACF links contain driven wheels, but undriven suspension wheels are only present in the
+-- ordinary constraint tree. Walk the connected tree from Base and known drive wheels, adding
+-- only wheel/tire/track-looking props. This reaches front wheels without welding body/armor
+-- props that happen to belong to the same contraption.
+local function discoverConstraintTreeWheels()
+    local queue, queued, visited = {}, {}, {}
+    local head, tail, inspected = 1, 0, 0
+
+    local function enqueue(ent)
+        if not isValid(ent) or queued[ent] then return end
+        tail = tail + 1
+        queue[tail] = ent
+        queued[ent] = true
+    end
+
+    enqueue(Base)
+    for i = 1, math.min(WheelCount, MAX_WHEELS) do enqueue(Wheels[i]) end
+
+    while head <= tail and inspected < MAX_CONSTRAINT_TREE do
+        local ent = queue[head]
+        queue[head] = nil
+        head = head + 1
+        if not visited[ent] then
+            visited[ent] = true
+            inspected = inspected + 1
+            if isConstraintTreeWheel(ent) then addWheel(ent) end
+
+            local ok, entries = pcall(constraint_getTable, ent)
+            if ok and entries then
+                for i = 1, #entries do
+                    local entry = entries[i]
+                    for _, key in ipairs({"Ent1", "Ent2", "Ent3", "Ent4"}) do
+                        local other = entry[key]
+                        if other and other ~= ent then enqueue(other) end
+                    end
+                end
+            end
+        end
+    end
 end
 
 -- Engage/disengage all latches. Latched == engage is a no-op by invariant: Latched is
@@ -603,22 +796,71 @@ end
 -- loses its constraint with it (auto-removed); the handle is dropped on disengage.
 local function setWeldLatches(engage)
     if DISABLE_WELD_BRAKE then engage = false end
-    if engage == Latched then return end
+    if not engage and not Latched then
+        WeldRetryCountdown = 0
+        return
+    end
+    if engage and Latched then return end
+    if engage and WeldRetryCountdown > 0 then
+        WeldRetryCountdown = WeldRetryCountdown - 1
+        return
+    end
     if engage and not isInputEntity(Base) then return end
-    for i = 1, WheelCount do
+    if engage and WheelCount == 0 then
+        Latched = false
+        return
+    end
+
+    local allEngaged = engage
+    for i = 1, math.min(WheelCount, MAX_WHEELS) do
         local w = Wheels[i]
         local held = WeldLatches[w]
         if engage then
-            if isValid(w) and not (held and held:isValid()) then
-                local ok, c = pcall(constraint_weld, w, Base, 0, 0, 0, true)
-                WeldLatches[w] = (ok and c) or nil
+            if isValid(w) then
+                if not (held and held:isValid()) then
+                    local ok, c = pcall(constraint_weld, w, Base, 0, 0, 0, true)
+                    WeldLatches[w] = (ok and c) or nil
+                end
+                if not WeldLatches[w] then allEngaged = false end
+            else
+                allEngaged = false
             end
         else
             if held and held:isValid() then pcall(held.remove, held) end
             WeldLatches[w] = nil
         end
     end
-    Latched = engage
+    -- Do not mark the latch active when a permission/constraint failure was swallowed:
+    -- that would make the early-out suppress every later retry and silently remove the
+    -- parked hold. A partial/failed sweep retries on the next settled tick.
+    Latched = allEngaged
+    WeldRetryCountdown = allEngaged and 0 or DRIVETRAIN_RETRY_TICKS
+end
+
+-- AdvDupe2 can restore a parked AMH/AIO wheel-to-Base weld before this chip starts.
+-- Those constraints are not in WeldLatches, so setWeldLatches(false) cannot see them.
+-- Remove only pre-existing Welds whose other endpoint is the configured Base; leave
+-- wheel bearings, suspension joints, and welds to other parts of the rig untouched.
+local function removePreExistingWheelBaseWelds()
+    if not isInputEntity(Base) then return end
+
+    for i = 1, math.min(WheelCount, MAX_WHEELS) do
+        local wheel = Wheels[i]
+        if isValid(wheel) then
+            local ok, entries = pcall(constraint_getTable, wheel)
+            if ok and entries then
+                for j = 1, #entries do
+                    local entry = entries[j]
+                    if entry.Type == "Weld" then
+                        local other = entry.Ent1 == wheel and entry.Ent2 or entry.Ent1
+                        if other == Base and entry.Constraint then
+                            pcall(entry.Constraint.remove, entry.Constraint)
+                        end
+                    end
+                end
+            end
+        end
+    end
 end
 
 -- Debounced hold: setWeldLatches engages the instant speed dips below the gate, so a rig
@@ -676,7 +918,8 @@ local function addEngine(ent)
 end
 
 -- Recursively walk the gearbox graph from the MainGearbox toward the engines,
--- crossing ANY number of intermediate gearboxes / transfer cases. `ratioToMain`
+-- crossing intermediate gearboxes / transfer cases, including ACF/ACE differentials:
+-- both mods expose differential entities through acfIsGearbox(). `ratioToMain`
 -- is the cumulative ratio from the node we're exploring up to the MainGearbox
 -- input -- the product of the current total ratios of the gearboxes BETWEEN this
 -- node and the MainGearbox. When an engine is reached, that product is its
@@ -685,7 +928,10 @@ end
 -- engine -> gearbox -> CVT reads the right wheel speed (not just engine -> CVT).
 -- Downstream L/R transfers are also walked but terminate at wheels (no engine),
 -- so they never set EngineUpstreamRatio; their ratio is captured by findTransfers.
-local function discoverEnginesFrom(node, ratioToMain, visited, depth)
+local function discoverEnginesFrom(node, ratioToMain, visited, depth, state)
+    if state.nodes >= MAX_DRIVETRAIN_NODES then return end
+    state.nodes = state.nodes + 1
+
     local links = node:acfLinks()
     for i = 1, #links do
         local link = links[i]
@@ -698,7 +944,7 @@ local function discoverEnginesFrom(node, ratioToMain, visited, depth)
             visited[link] = true
             -- Engine RPM passes through `link` before reaching `node`, so `link`'s
             -- current total ratio multiplies into the engine -> CVT reduction.
-            discoverEnginesFrom(link, ratioToMain * gearboxCurrentRatio(link), visited, depth + 1)
+            discoverEnginesFrom(link, ratioToMain * gearboxCurrentRatio(link), visited, depth + 1, state)
         elseif isWheel(link) then
             -- Gearbox/transfer links that are neither engines nor gearboxes are the
             -- drive wheels (both ACF-3 and ACE list them in acfLinks). Collected for
@@ -708,10 +954,76 @@ local function discoverEnginesFrom(node, ratioToMain, visited, depth)
     end
 end
 
+-- ACE only records an engine in a gearbox's Master list. A gearbox -> gearbox link is
+-- stored solely in the upstream gearbox's WheelLink, so starting at a downstream CVT
+-- cannot walk backward through an ACE differential train. For that case, start at each
+-- local engine and follow its GearLink/WheelLink direction until MainGearbox is reached.
+-- This is intentionally a fallback: find.byClass needs the SF find permission and has a
+-- larger server-wide cost than direct acfLinks(), so it is used only after the normal walk
+-- found no engines and is bounded both by candidate count and graph nodes.
+local find_byClass = find.byClass
+local function findMainGearboxFrom(node, ratioToMain, visited, depth, state)
+    if node == MainGearbox then return ratioToMain end
+    if state.nodes >= MAX_DRIVETRAIN_NODES or depth >= MAX_DRIVETRAIN_DEPTH then return nil end
+    state.nodes = state.nodes + 1
+
+    local links = node:acfLinks()
+    for i = 1, #links do
+        local link = links[i]
+        if link == MainGearbox then return ratioToMain end
+        if (isGearbox(link) or isTransferCase(link)) and not visited[link] then
+            visited[link] = true
+            -- `link` is between this node and MainGearbox, so include its live ratio.
+            local ratio = findMainGearboxFrom(
+                link, ratioToMain * gearboxCurrentRatio(link), visited, depth + 1, state)
+            if ratio then return ratio end
+        end
+    end
+    return nil
+end
+
+local function discoverEnginesFromForwardLinks()
+    if ForwardEngineSearchAvailable == false then return end
+
+    local mainOwner = MainGearbox:getOwner()
+    local filter = mainOwner and function(ent) return ent:getOwner() == mainOwner end or nil
+    local ok, candidates = pcall(find_byClass, "acf_engine", filter)
+    if not ok or not candidates then
+        ForwardEngineSearchAvailable = false
+        return
+    end
+    ForwardEngineSearchAvailable = true
+
+    for i = 1, math.min(#candidates, MAX_ENGINE_SEARCH) do
+        local engine = candidates[i]
+        if isEngine(engine) and not containsEntity(Engines, engine) then
+            local visited = {}
+            visited[engine] = true
+            local ratio = findMainGearboxFrom(engine, 1, visited, 0, {nodes = 0})
+            if ratio and addEngine(engine) and EngineUpstreamRatio == nil then
+                EngineUpstreamRatio = ratio
+            end
+        end
+    end
+end
+
 local function discoverEngines()
     local visited = {}
     visited[MainGearbox] = true
-    discoverEnginesFrom(MainGearbox, 1, visited, 0)
+    discoverEnginesFrom(MainGearbox, 1, visited, 0, {nodes = 0})
+    if EngineCount == 0 then
+        -- The normal linked walk is cheap enough for every failed-refresh retry. The
+        -- ACE reverse-link fallback scans server engines, so retry it only every fifth
+        -- failed refresh; rewiring MainGearbox/Base explicitly resets this countdown.
+        if ForwardEngineSearchCountdown <= 0 then
+            discoverEnginesFromForwardLinks()
+            ForwardEngineSearchCountdown = FORWARD_ENGINE_SEARCH_REFRESHES
+        else
+            ForwardEngineSearchCountdown = ForwardEngineSearchCountdown - 1
+        end
+    else
+        ForwardEngineSearchCountdown = 0
+    end
 end
 
 -- Authoritative engine-liveness walk: every engine still valid and wired. Run on every
@@ -815,9 +1127,13 @@ local function resetDrivetrainState()
     -- Drop any parked-hold welds BEFORE the wheel list is cleared, so a relinked or
     -- rebuilt drivetrain never leaks welds or holds stale wheels.
     setWeldLatches(false)
+    clearTurnWeldLatches()
     WheelCount  = 0
     WheelHas    = {}
     WeldLatches = {}
+    TurnWeldLatches = {}
+    TurnWeldOwner = 0
+    CounterWeldSide = 0
     clearArray(Wheels)
     MainWL, LeftWL, RightWL     = nil, nil, nil
     LeftTransfer, RightTransfer = nil, nil
@@ -828,6 +1144,9 @@ local function resetDrivetrainState()
     EngineUpstreamRatio         = nil
     CanNeutralSteer             = false
     DetectedDualClutch          = false
+    DetectedRegenSteering       = false
+    LeftTransferDual            = false
+    RightTransferDual           = false
     AutoSteerInvert             = false
     EngineReady                 = false
     GearCount, ReverseGears     = 0, 0
@@ -844,7 +1163,7 @@ local function resetDrivetrainState()
     -- Force the next writeEngineWires to push to the rebuilt engine list even if
     -- (throttle, active) matches the pre-refresh value (the gate above is keyed on
     -- the values, not on which engines exist).
-    LastEngineThrottle, LastEngineActive = nil, nil
+    resetOutputWriteCache()
     clearArray(GearSpeeds)
     clearArray(GearShiftSpeeds)
     clearArray(GearSlots)
@@ -856,14 +1175,14 @@ local function assignTransfersByBaseSide(transferLinks, transfers)
     if not hasAutoSideBase() or transfers < 2 then return false end
 
     local avg = 0
-    for i = 1, transfers do
+    for i = 1, math.min(transfers, MAX_TRANSFER_LINKS) do
         avg = avg + baseSideY(transferLinks[i]:getPos())
     end
     avg = avg / transfers
 
     local leftY, rightY = SIDE_DETECT_EPSILON, -SIDE_DETECT_EPSILON
     local left, right = nil, nil
-    for i = 1, transfers do
+    for i = 1, math.min(transfers, MAX_TRANSFER_LINKS) do
         local link = transferLinks[i]
         local sideY = baseSideY(link:getPos()) - avg
         if sideY > leftY then
@@ -893,7 +1212,7 @@ end
 local function findTransfers(gearLinks)
     local transfers = 0
     local transferLinks = {}
-    for i = 1, #gearLinks do
+    for i = 1, math.min(#gearLinks, MAX_GEAR_LINKS) do
         local link = gearLinks[i]
         if isTransferCase(link) then
             transfers = transfers + 1
@@ -935,7 +1254,7 @@ local function buildGearSchedules()
     -- Top-of-powerband wheel surface speed in km/h for a given gear ratio.
     local commonVal = (PowerMax / 60) * WHEEL_DIAMETER * math.pi
 
-    for i = 1, totalGears do
+    for i = 1, math.min(totalGears, MAX_GEAR_SLOTS) do
         local ratio = MainGearbox:acfGearRatio(i)
         if ratio ~= 0 then
             -- engine -> [intermediate gearboxes] -> CVT(gear i) -> [transfer] -> wheel
@@ -960,7 +1279,7 @@ end
 local function debugPrintGearSchedule()
     if not DEBUG_GEARS then return end
     local ratios = {}
-    for i = 1, GearCount do ratios[i] = MainGearbox:acfGearRatio(GearSlots[i]) or 0 end
+    for i = 1, math.min(GearCount, MAX_GEAR_SLOTS) do ratios[i] = MainGearbox:acfGearRatio(GearSlots[i]) or 0 end
     print("engines", EngineCount, "powerband", PowerMin, PowerMax)
     print("main final", MainGearbox:acfFinalRatio() or 0, "transfer ratio", TransferRatio,
         "upstream ratio", EngineUpstreamRatio or 1)
@@ -975,13 +1294,25 @@ local function updateEngineVariables()
     resetDrivetrainState()
     if not isGearbox(MainGearbox) then
         stopStaleEngineWires(previousEngineWLs)
+        DrivetrainRetryCountdown = DRIVETRAIN_RETRY_TICKS
         return
     end
 
     local gearLinks = MainGearbox:acfLinks()
     discoverEngines()
     stopStaleEngineWires(previousEngineWLs)
-    if EngineCount < 1 or EngineWeight <= 0 then return end
+    if EngineCount < 1 or EngineWeight <= 0 then
+        DrivetrainRetryCountdown = DRIVETRAIN_RETRY_TICKS
+        return
+    end
+
+    -- Constraint traversal is only useful once an engine was found and the chip can
+    -- actually drive or latch the rig. Keeping it after the early return avoids a
+    -- 256-node tree walk every tick while a drivetrain is incomplete.
+    if not DISABLE_WELD_BRAKE or WELD_BRAKE_TURNS then
+        discoverConstraintTreeWheels()
+        removePreExistingWheelBaseWelds()
+    end
 
     PowerMin   = PowerMin / EngineWeight
     PowerMax   = PowerMax / EngineWeight
@@ -1003,7 +1334,10 @@ local function updateEngineVariables()
     if isValid(RightTransfer) then RightWL = RightTransfer:getWirelink() end
 
     CanNeutralSteer    = transfers >= 2 and LeftWL ~= nil and RightWL ~= nil
+    LeftTransferDual   = CanNeutralSteer and isDualClutch(LeftTransfer)
+    RightTransferDual  = CanNeutralSteer and isDualClutch(RightTransfer)
     DetectedDualClutch = not CanNeutralSteer and isDualClutch(MainGearbox)
+    DetectedRegenSteering = not CanNeutralSteer and isRegenSteering(MainGearbox)
     if DetectedDualClutch then detectDualClutchSteerSide() end
     -- Reseed the throttled per-tick liveness cache from this authoritative walk so
     -- enginesReadyGated() can't serve a pre-refresh verdict (which would respin the gate).
@@ -1011,6 +1345,7 @@ local function updateEngineVariables()
     EngineRecheckCountdown = ENGINE_RECHECK_TICKS
     EngineReady        = MainWL ~= nil and EnginesReadyCached and PowerMax > 0
         and GearCount > 0 and (transfers < 2 or CanNeutralSteer)
+    DrivetrainRetryCountdown = EngineReady and 0 or DRIVETRAIN_RETRY_TICKS
 end
 
 ----------------------------------------------------------------------
@@ -1023,15 +1358,20 @@ local function resetCounterSteer()
     CounterSteerYawF = 0
     CounterSteerWarm = false
     CounterSteerSide = 0
+    clearCounterSteerWeld()
 end
 
 local function applyFailClosed()
+    clearTurnWeldLatches()
     OutputGearSlot = 1
     OutputGear     = GearSlots[1] or ReverseGearSlots[1] or 1
     OutputLeftGear, OutputRightGear = FORWARD_TRANSFER_GEAR, FORWARD_TRANSFER_GEAR
+    OutputSteerRate = 0
     OutputThrottle = 0
     setBothSides(MAX_BRAKE_POWER, CLUTCH_FULL)
     ClutchState = CLUTCH_FULL
+    ClutchEngagementAllowed = false
+    SteerCommand = 0
     -- Keep any parked-hold welds while the drivetrain is missing (holding is safe and
     -- a dead wheel's weld auto-removes), but never hold against an invalid Base.
     if not isInputEntity(Base) then setWeldLatches(false) end
@@ -1039,9 +1379,13 @@ local function applyFailClosed()
 end
 
 local function applyIdle()
+    clearTurnWeldLatches()
     OutputThrottle = IDLE_THROTTLE
+    OutputSteerRate = 0
     setBothSides(MAX_BRAKE_POWER, CLUTCH_FULL)
     ClutchState = CLUTCH_FULL
+    ClutchEngagementAllowed = false
+    SteerCommand = 0
 end
 
 local function computeBrakePower(speed)
@@ -1070,7 +1414,16 @@ end
 -- builds and RPM recovers on its own. Reset to CLUTCH_FULL on any no-throttle path so each
 -- launch starts fully disengaged.
 local function clutchEngage(rpm)
-    local target = clutchReleaseFromRPM(rpm)
+    local hysteresis = PowerMin * CLUTCH_RPM_HYSTERESIS
+    if ClutchEngagementAllowed then
+        if rpm < BiteRPM - hysteresis then ClutchEngagementAllowed = false end
+    elseif rpm > BiteRPM + hysteresis then
+        ClutchEngagementAllowed = true
+    end
+
+    -- Hold the clutch fully open below the lower threshold until RPM clears the upper
+    -- threshold again. This prevents the target from flipping at BiteRPM every tick.
+    local target = ClutchEngagementAllowed and clutchReleaseFromRPM(rpm) or CLUTCH_FULL
     local rate   = (target < ClutchState) and CLUTCH_ENGAGE_RATE or CLUTCH_RELEASE_RATE
     local step   = rate * THINK_DT
     ClutchState  = ClutchState + clampValue(target - ClutchState, -step, step)
@@ -1103,7 +1456,7 @@ local function chooseGearSlot(driveDir, speed, neutralSteer)
     return driveDir
 end
 
-local function applyNeutralSteer(driveDir, steerDir, brakePower, hasDrive, hasSteer)
+local function applyNeutralSteer(driveDir, steerDir, brakePower, hasDrive, hasSteer, counterOverride)
     -- A/D driver-steering flip. Inverting steerDir at the source flips both the
     -- pivot spin direction and the braked side together, so A/D respond the other
     -- way consistently. The yaw auto-correction (applyCounterSteer) deliberately
@@ -1111,9 +1464,11 @@ local function applyNeutralSteer(driveDir, steerDir, brakePower, hasDrive, hasSt
     -- it. (Neutral steer's physical side comes from the transfer assignment, so it
     -- does not consult AutoSteerInvert -- that is the dual-clutch/brake-steer path;
     -- INVERTED_TRANSFERS is the transfer-side fix.)
+    local manualWeldSide = steerDir
     if INVERT_STEERING then steerDir = -steerDir end
 
     if not hasDrive and hasSteer then
+        clearTurnWeldLatches()
         -- Pure pivot: opposite transfer gears spin tracks in opposite directions.
         if steerDir < 0 then
             OutputLeftGear, OutputRightGear = REVERSE_TRANSFER_GEAR, FORWARD_TRANSFER_GEAR
@@ -1128,37 +1483,66 @@ local function applyNeutralSteer(driveDir, steerDir, brakePower, hasDrive, hasSt
     end
 
     -- A -> brake left, D -> brake right.
+    if not counterOverride then setManualTurnWeld(manualWeldSide) end
+    local weldedTurn = aceTurnWeldActive()
     if steerDir < 0 then
-        OutputLeftBrake, OutputRightBrake = brakePower, 0
-        OutputLeftClutch = CLUTCH_FULL
+        OutputLeftBrake, OutputRightBrake = weldedTurn and 0 or brakePower, 0
+        OutputLeftClutch = turnClutchState()
     elseif steerDir > 0 then
-        OutputLeftBrake, OutputRightBrake = 0, brakePower
-        OutputRightClutch = CLUTCH_FULL
+        OutputLeftBrake, OutputRightBrake = 0, weldedTurn and 0 or brakePower
+        OutputRightClutch = turnClutchState()
+    else
+        clearTurnWeldLatches()
+        return
     end
+
+    -- Neutral-steer vehicles also use a braked side for driven A/D turns. The
+    -- temporary weld was established above before selecting the actuator fallback.
 end
 
-local function applyBrakeSteer(driveDir, steerDir, brakePower, hasDrive, hasSteer, speed, steerOnlyDrive)
+local function applyBrakeSteer(driveDir, steerDir, brakePower, hasDrive, hasSteer, speed, steerOnlyDrive, counterOverride)
     if CanNeutralSteer and driveDir < 0 and ReverseGears == 0 then
         OutputLeftGear, OutputRightGear = REVERSE_TRANSFER_GEAR, REVERSE_TRANSFER_GEAR
     end
 
     local canSteerThisTick = hasSteer
         and (hasDrive or speed > 1 or steerOnlyDrive)
-        and (CanNeutralSteer or DetectedDualClutch)
-    if not canSteerThisTick then return end
+        and (CanNeutralSteer or DetectedDualClutch or DetectedRegenSteering)
+    if not canSteerThisTick then
+        shapeSteering(0)
+        clearTurnWeldLatches()
+        return
+    end
 
-    local turnDir = steerDir
+    local shapedSteer = shapeSteering(clampValue(steerDir, -1, 1))
+    if shapedSteer == 0 then
+        clearTurnWeldLatches()
+        return
+    end
+
+    local turnDir = shapedSteer
     if AutoSteerInvert ~= INVERT_STEERING then turnDir = -turnDir end
 
-    addTurnBrake(turnDir, brakePower, CLUTCH_FULL)
+    if DetectedRegenSteering then
+        -- DoubleDiff's dedicated steering actuator replaces the selected-side brake
+        -- maneuver. Its sign matches AMH's brake-side convention (see applyCounterSteer).
+        clearTurnWeldLatches()
+        OutputSteerRate = turnDir
+    else
+        if not counterOverride then setManualTurnWeld(shapedSteer) end
+        if not aceTurnWeldActive() then
+            addTurnBrake(turnDir, brakePower * math.abs(shapedSteer), CLUTCH_FULL)
+        else
+            addTurnBrake(turnDir, 0, turnClutchState())
+        end
+    end
 end
 
 -- Flat straight-line yaw corrector. Brakes ONE track proportional to how far the hull's
 -- yaw rate exceeds COUNTERSTEER_THRESHOLD, on the SAME side convention as A/D steering.
 -- A real deadband + a side commitment that only changes through the deadband kill the
 -- old left/right chatter.
-local function applyCounterSteer(driveDir, brakePower, speed)
-    local yawRate = Base:getAngleVelocity().z
+local function applyCounterSteer(driveDir, brakePower, speed, yawRate)
 
     -- 1) Light de-noise low-pass (seed on first engaged tick so it doesn't lag in from 0).
     if not CounterSteerWarm then
@@ -1182,30 +1566,25 @@ local function applyCounterSteer(driveDir, brakePower, speed)
     local speedFactor = 1 + speed / BRAKE_SPEED_GATE
     local threshold = COUNTERSTEER_THRESHOLD * speedFactor
 
-    -- 2) Real deadband: inside it, apply NO brake and DROP the side commitment. The hull
-    -- coasts, so it can settle without a single left/right alternation.
+    -- 2) Real deadband: inside it, apply NO brake and drop the side commitment. The hull
+    -- coasts, so it can settle without a single left/right alternation. The active
+    -- counter-steer weld is released here before returning to normal drive.
     if ay <= threshold then
         CounterSteerSide = 0
+        clearCounterSteerWeld()
         return
     end
 
     -- 3) Flat proportional brake above the deadband (no prediction, no floor, no window).
-    -- CS_BRAKE_SCALE keeps the gain proportional on ACE's 0..1 brake scale.
     local correctionBrake = clampValue(
-        (ay - threshold) * COUNTERSTEER_GAIN * CS_BRAKE_SCALE / speedFactor, 0, brakePower)
+        (ay - threshold) * CS_BRAKE_GAIN / speedFactor, 0, brakePower)
 
-    -- 4) Side tied to the A/D steering convention (NOT a separate invert), so if A/D
-    -- steers correctly on a rig, counter-steer corrects correctly by construction.
-    -- driveDir handles reverse; AutoSteerInvert ~= INVERT_STEERING is the exact flip
-    -- applyBrakeSteer uses.
+    -- 4) Countersteer uses the physical yaw sign directly. The CVT/two-transfer path
+    -- already maps positive yaw to the right brake; applying INVERT_STEERING here would
+    -- reverse that correction and make it fight the drivetrain.
     local yawWhileDriving = y * driveDir
-    if AutoSteerInvert ~= INVERT_STEERING then yawWhileDriving = -yawWhileDriving end
-    -- Sign (v0.23.1 fix): with forward drive, braking a track yaws the hull TOWARD
-    -- that side, and Source +yaw is LEFT (CCW) -- so damping a POSITIVE yaw needs the
-    -- RIGHT track: yawWhileDriving > 0 -> +1. (The long-working v0.17-era config
-    -- encoded this same mapping via its INVERT_COUNTERSTEER=true default; v0.23.0
-    -- shipped the raw < 0 form and braked the wrong side on every A/D-correct rig.)
-    local wantSide = (yawWhileDriving > 0) and 1 or -1   -- +1 = right track, -1 = left (addTurnBrake turnDir)
+    -- Positive yaw is corrected with the right-side brake; negative yaw uses left.
+    local wantSide = (yawWhileDriving > 0) and 1 or -1   -- +1 = right track, -1 = left
 
     -- 5) Anti-alternation: one braked side per yaw-SIGN excursion. wantSide only changes
     -- when the filtered yaw sign flips, so within one excursion the side cannot ping-pong;
@@ -1215,7 +1594,17 @@ local function applyCounterSteer(driveDir, brakePower, speed)
     -- brakes the wrong track and pumps the spin. Caught by the fleet sim, 2026-07-05.)
     CounterSteerSide = wantSide
 
-    addTurnBrake(CounterSteerSide, correctionBrake, CLUTCH_FULL)
+    updateCounterSteerWeld(CounterSteerSide)
+    -- ACF/ACE welds are preferred, but the actuator is not considered active until the
+    -- weld helper confirms every selected wheel. Preserve the proportional brake fallback
+    -- when weld creation fails or is unavailable.
+    if DetectedRegenSteering then
+        -- ACE's positive Steer Rate turns right, matching AMH's positive selected
+        -- brake side. Scale the brake-equivalent correction into the -1..1 input.
+        OutputSteerRate = CounterSteerSide * (correctionBrake / math.max(brakePower, 1e-6))
+    elseif not aceTurnWeldActive() then
+        addTurnBrake(CounterSteerSide, correctionBrake, CLUTCH_FULL)
+    end
 end
 
 ----------------------------------------------------------------------
@@ -1224,12 +1613,20 @@ end
 local function needsDrivetrainRefresh()
     if EngineStateDirty
         or MainGearbox ~= PrevMainGearbox
-        or not isValid(MainGearbox)   -- isGearbox re-check happens in updateEngineVariables
-        or not enginesReadyGated()    -- throttled engine-liveness walk (see enginesReadyGated)
-        or not EngineReady
-        or MainWL == nil then
+        or not isValid(MainGearbox) then -- isGearbox re-check happens in updateEngineVariables
         return true
     end
+    -- A missing engine/wirelink is expected while a dupe is still assembling. Do not
+    -- re-run recursive ACF discovery and generic constraint scanning every timer fire;
+    -- input changes bypass this delay through EngineStateDirty.
+    if not EngineReady or MainWL == nil then
+        if DrivetrainRetryCountdown > 0 then
+            DrivetrainRetryCountdown = DrivetrainRetryCountdown - 1
+            return false
+        end
+        return true
+    end
+    if not enginesReadyGated() then return true end
     if CanNeutralSteer then
         return not isValid(LeftTransfer) or not isValid(RightTransfer)
             or LeftWL == nil or RightWL == nil
@@ -1253,40 +1650,65 @@ local function mainLogic()
     end
 
     -- 2) Fail closed: no throttle, fallback gear, full brake/clutch.
-    if not isValid(MainGearbox) or not isInputEntity(Base) or not isWirelinkAlive(Pod) or not EngineReady then
+    if not isValid(MainGearbox) or not isInputEntity(Base) or not podReadyGated() or not EngineReady then
         applyFailClosed()
         writeOutputs()
         return
     end
 
-    -- 3) Read driver intent and vehicle state.
-    local vel      = Base:getVelocity()
-    local speed    = math.sqrt(vel.x * vel.x + vel.y * vel.y) * SPEEDCONV
-    local rpm      = getEngineRPM()
+    -- 3) Read driver intent and vehicle state. Read the pod before the expensive
+    -- engine/yaw samples so a parked, no-input vehicle can take the idle fast path.
     local driveDir = (Pod["W"] or 0) - (Pod["S"] or 0)
     local steerDir = (Pod["D"] or 0) - (Pod["A"] or 0)
+
+    local vel   = Base:getVelocity()
+    local speed = math.sqrt(vel.x * vel.x + vel.y * vel.y) * SPEEDCONV
 
     local neutralSteer   = CanNeutralSteer and not HAS_WHEELS and not DISABLE_NEUTRAL_STEER
     local brakeSteer     = not HAS_WHEELS and not neutralSteer
     local hasDrive       = driveDir ~= 0
     local hasSteer       = steerDir ~= 0
-    -- Brake-steer chassis: pure steering also drives forward.
+    local canCounterSteer = CanNeutralSteer or DetectedDualClutch or DetectedRegenSteering
+
+    -- A stopped, no-input rig has the same actuator state as the old RPM-gated
+    -- idle branch: zero throttle, disengaged clutch, and parked welds. Skip the
+    -- engine RPM and reference-yaw queries plus the rest of the steering solver.
     local steerOnlyDrive = brakeSteer and not hasDrive and hasSteer
     if steerOnlyDrive then driveDir = 1 end
     local hasInput = hasDrive or (neutralSteer and hasSteer) or steerOnlyDrive
-
-    -- 4) Reset per-tick side gears (steering branches override).
-    OutputLeftGear, OutputRightGear = FORWARD_TRANSFER_GEAR, FORWARD_TRANSFER_GEAR
-
-    -- 5) Idle-while-parked: warm engine without letting it move; weld latches hold it.
-    if not hasInput and speed < 1 and rpm < BiteRPM then
+    if not hasInput and speed < 1 then
         holdWeldLatches(true)
         applyIdle()
         writeOutputs()
         return
     end
 
-    -- 6) Pick brake power, then throttle + base clutch state.
+    local rpm = getEngineRPM()
+    local yawRate = 0
+    if canCounterSteer and hasDrive then yawRate = sampleReferenceYawRate() end
+    local counterOverride = hasSteer and math.abs(yawRate) >= COUNTERSTEER_EMERGENCY_YAW
+    local counterSteerEligible = not HAS_WHEELS and canCounterSteer and hasDrive
+        and (not hasSteer or counterOverride)
+    -- Temporary turn welds belong to active A/D or counter-steer correction. Drop them
+    -- before coasting or parked-hold paths; counter-steer clears its own latch on deadband re-entry.
+    if hasSteer and not counterOverride and (CounterWeldSide ~= 0 or TurnWeldOwner == 2) then
+        clearCounterSteerWeld()
+    end
+    if counterOverride and TurnWeldOwner == 1 then
+        clearTurnWeldLatches()
+    end
+    if not hasSteer and counterSteerEligible and TurnWeldOwner == 1 then
+        clearTurnWeldLatches()
+    end
+    if not hasSteer and not counterSteerEligible then
+        clearTurnWeldLatches()
+        clearCounterSteerWeld()
+    end
+    -- 4) Reset per-tick side gears (steering branches override).
+    OutputLeftGear, OutputRightGear = FORWARD_TRANSFER_GEAR, FORWARD_TRANSFER_GEAR
+    OutputSteerRate = 0
+
+    -- 5) Pick brake power, then throttle + base clutch state.
     -- No WASD input always brakes; hasInput overrides below to release.
     local brakePower = computeBrakePower(speed)
     setBothSides(brakePower, CLUTCH_FULL)
@@ -1305,6 +1727,7 @@ local function mainLogic()
         holdWeldLatches(speed < WELD_STOP_SPEED)
         OutputThrottle = IDLE_THROTTLE
         ClutchState    = CLUTCH_FULL
+        ClutchEngagementAllowed = false
     end
 
     -- 7) Choose gear slot and resolve to a real ACF gear number.
@@ -1312,15 +1735,17 @@ local function mainLogic()
 
     -- 8) Steering.
     if neutralSteer then
-        applyNeutralSteer(driveDir, steerDir, brakePower, hasDrive, hasSteer)
+        applyNeutralSteer(driveDir, steerDir, brakePower, hasDrive, hasSteer, counterOverride)
     elseif brakeSteer then
-        applyBrakeSteer(driveDir, steerDir, brakePower, hasDrive, hasSteer, speed, steerOnlyDrive)
+        applyBrakeSteer(driveDir, steerDir, brakePower, hasDrive, hasSteer, speed, steerOnlyDrive, counterOverride)
     end
 
-    -- 9) Straight-line yaw correction (tracked, driving, no A/D steer). Always-on flat
-    -- corrector, speed-compensated; see applyCounterSteer.
-    if not HAS_WHEELS and hasDrive and not hasSteer then
-        applyCounterSteer(driveDir, brakePower, speed)
+    -- 9) Straight-line yaw correction (tracked, driving, no A/D steer). It needs distinct
+    -- physical sides: two transfer wirelinks use one Brake/Clutch each (or their dual
+    -- equivalents), and a dual main gearbox uses its Left/Right fields. A plain main
+    -- gearbox has only one Brake and cannot represent a selected correction side.
+    if counterSteerEligible then
+        applyCounterSteer(driveDir, brakePower, speed, yawRate)
     else
         resetCounterSteer()
     end
@@ -1355,3 +1780,4 @@ timer.create("AMH_mainLogicLoop", THINK_DT, 0, function()
         PerfNextPrint = now + 1
     end
 end)
+-- sftool-allow: FUNCTION_TOO_LARGE intentional sequential drivetrain controller loop
