@@ -217,6 +217,7 @@ local lastMember, lastMemberPos = 0, nil
 local lastPrune = -PRUNE_INTERVAL
 local pendingClaims = {}                 -- [missionId] = { list = { {chip=,name=,time=,bid=} }, scheduled = bool }
 local awarded       = {}                 -- [missionId] = { pos=,rounds=,name=,net=,expire= } (winner-local)
+local pendingAwards = {}                 -- [missionId] = { owner=,net=,expire= } (outstanding claim)
 local svcId, svcArmed, lastReported = 0, false, 0
 local respondOrder  = nil                -- pending .-accept fan-out order for this chip's host {id=, expire=}
 
@@ -542,10 +543,23 @@ local function handleRespond(netName, missionId, acceptor)
     respondOrder = { id = missionId, expire = timer.curtime() + RESPOND_ORDER_TTL }
 end
 
-local function handleAward(id, pos, rounds, name, netName)
+local function handleAward(sender, id, pos, rounds, name, netName)
+    -- The sender is the mission-owner chip that won arbitration. Accept an award only when this
+    -- chip has an outstanding claim for the same mission owner and PBNC net; arbitrary remotes must
+    -- not be able to inject an autonomous target or round count into a public gun controller.
+    id = tonumber(id)
+    local pending = id and pendingAwards[id]
+    local now = timer.curtime()
+    if not pending or pending.expire <= now or not isValid(sender)
+        or sender ~= pending.owner or pending.net ~= curNet or netName ~= pending.net then
+        if id then pendingAwards[id] = nil end
+        return
+    end
+    pendingAwards[id] = nil
+
     -- payload order: PBNC_AWARD(id, pos, rounds, name, net)
     local order = { pos = pos, rounds = rounds or 1, name = name or "",
-        net = netName or curNet, expire = timer.curtime() + SERVICE_WINDOW }
+        net = netName, expire = now + SERVICE_WINDOW }
     awarded[id] = order
     fireChange()
     fireAward({ id = id, pos = order.pos, rounds = order.rounds, name = order.name,
@@ -561,6 +575,11 @@ local function attemptClaim(id, bid)
     local rec = gt:get("mission:" .. id)
     if not rec or rec.kind ~= "artillery" or rec.status ~= "open" or rec.net ~= curNet then return false end
     if not isValid(rec.oc) then return false end
+    pendingAwards[id] = {
+        owner = rec.oc,
+        net = curNet,
+        expire = timer.curtime() + ARTY_LIFETIME
+    }
     safeRunRemote(rec.oc, "PBNC_CLAIM", id, displayName(), tonumber(bid))
     return true
 end
@@ -585,6 +604,9 @@ local function pruneStale(now)
         end
     end
     if rem then for i = 1, #rem do gt:remove(rem[i]) end end
+    for id, pending in pairs(pendingAwards) do
+        if pending.expire <= now then pendingAwards[id] = nil end
+    end
     for id, a in pairs(awarded) do
         if a.expire <= now then
             awarded[id] = nil
@@ -610,7 +632,7 @@ local function remoteBody(sender, owner_, msg, a, b, c, d, e)
     elseif msg == "PBNC_CLAIM" then
         handleClaim(sender, a, b, c)
     elseif msg == "PBNC_AWARD" then
-        handleAward(a, b, c, d, e)
+        handleAward(sender, a, b, c, d, e)
     elseif msg == "PBNC_RESPOND" then
         handleRespond(a, b, c)
     end
@@ -1040,6 +1062,7 @@ function PBNC.shutdown(clearOwned)
     curNet, curPass, manualNet = "", "", false
     pendingTeamJoin = false
     pendingClaims = {}
+    pendingAwards = {}
     respondOrder = nil
     awarded = {}
     svcId, svcArmed, lastReported = 0, false, 0
